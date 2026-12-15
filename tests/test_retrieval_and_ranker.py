@@ -486,7 +486,8 @@ def test_assemble_daily_playlists_enforces_novelty_artist_caps_and_cross_playlis
         assert 16 <= len(new_tracks) <= 19
         assert 6 <= len(fam_tracks) <= 9
         assert "fam_vp_skip" not in {t.song.id for t in mix.tracks}
-        assert "new_dup_h00" not in {t.song.id for t in new_tracks}
+        assert "new_dup_h00" not in {t.song.id for t in mix.tracks}
+        assert all(t.song.id in heard_ids for t in fam_tracks)
 
         # Cross-playlist dedup for newly discovered tracks
         mix_new_ids = {t.song.id for t in new_tracks}
@@ -517,6 +518,72 @@ def test_assemble_daily_playlists_enforces_novelty_artist_caps_and_cross_playlis
         assert fam_positions[0] >= 1
         assert fam_positions[-1] - fam_positions[0] >= 10
         assert all(b - a >= 2 for a, b in zip(fam_positions, fam_positions[1:]))
+
+    # Deterministic case: even if an unplayed canonical duplicate has high score
+    # and few library anchors exist, Daily Mix familiar slots must never emit the unplayed duplicate video_id.
+    dup_only_cfg = AppConfig(playlist_size=4, max_daily_mixes=1, mix_novelty_ratio=0.50)
+    dup_lib = LibraryData(
+        raw={},
+        songs={"fam_vp_00": songs["fam_vp_00"], "fam_vp_01": songs["fam_vp_01"]},
+        events=[],
+        skips=[],
+        playlists=[],
+    )
+    dup_taste = TasteProfile(
+        song_scores={"fam_vp_00": 0.1, "fam_vp_01": 0.1},
+        artist_scores={"vp fam artist 0": 2.0},
+        artist_penalties={},
+        heard_song_ids={"fam_vp_00", "fam_vp_01"},
+        hard_skip_song_ids=set(),
+        hard_ban_artists=set(),
+        clusters=[
+            TasteCluster(
+                id="cluster_1",
+                name="V-Pop",
+                language="vi",
+                primary_genre="v-pop",
+                bridge_genres=["v-ballad"],
+                weight=1.0,
+                artist_names=["VP Fam Artist 0"],
+                artist_ids=[],
+                top_song_ids=["fam_vp_00", "fam_vp_01"],
+            )
+        ],
+        top_artist_names={"vp fam artist 0"},
+    )
+    dup_ranked = [
+        RankedTrack(
+            song=_make_song("new_dup_h00", "VPop Familiar 0 (Official Audio)", "VP Fam Artist 0"),
+            score=50.0,
+            arm_id="cluster_1:2hop_ytm",
+            layer="same_eco",
+            cluster_id="cluster_1",
+            reason="dup",
+            is_familiar=False,
+        ),
+        RankedTrack(
+            song=_make_song("dup_new_001", "Brand New A", "New Artist 1"),
+            score=0.9,
+            arm_id="cluster_1:2hop_ytm",
+            layer="same_eco",
+            cluster_id="cluster_1",
+            reason="new1",
+            is_familiar=False,
+        ),
+        RankedTrack(
+            song=_make_song("dup_new_002", "Brand New B", "New Artist 2"),
+            score=0.8,
+            arm_id="cluster_1:2hop_ytm",
+            layer="same_eco",
+            cluster_id="cluster_1",
+            reason="new2",
+            is_familiar=False,
+        ),
+    ]
+    dup_pls = assemble_daily_playlists(dup_ranked, dup_taste, dup_lib, dup_only_cfg, now_ms, random.Random(7))
+    dup_mix1_ids = {t.song.id for t in dup_pls[1].tracks}
+    assert "new_dup_h00" not in dup_mix1_ids
+    assert {"fam_vp_00", "fam_vp_01"} <= dup_mix1_ids
 
 
 def test_assemble_daily_playlists_smooths_bpm_transitions() -> None:
@@ -636,6 +703,9 @@ def test_assemble_smart_radio_ratio_and_exclusions() -> None:
         # Seed duplicate (same videoId & canonical duplicate) -> both excluded
         RankedTrack(seed, 0.99, "radio:2hop_ytm", "same_eco", "cluster_1", "seed"),
         RankedTrack(_make_song("seed_dup_01", "Seed Song (Official Audio)", "Wren Evans"), 0.98, "radio:2hop_ytm", "same_eco", "cluster_1", "dup"),
+        # Unplayed alternate uploads of heard songs -> must NOT leak into new OR familiar radio slots even with higher score
+        RankedTrack(_make_song("fam_dup_001", "Familiar VPop 1 (Official Audio)", "GREY D"), 5.0, "cluster_1:2hop_ytm", "same_eco", "cluster_1", "dup", is_familiar=False),
+        RankedTrack(_make_song("fam_dup_002", "Familiar VPop 2 (Official Audio)", "VSTRA"), 5.0, "cluster_1:2hop_ytm", "same_eco", "cluster_1", "dup", is_familiar=True),
         RankedTrack(_make_song("queue_new_1", "Already Queued New", "Radio Artist Q"), 0.97, "radio:2hop_ytm", "same_eco", "cluster_1", "q"),
         RankedTrack(_make_song("new_skip_01", "Skipped New", "Radio Artist S"), 0.96, "radio:2hop_ytm", "same_eco", "cluster_1", "sk"),
         RankedTrack(_make_song("banned_r_01", "Banned New", "Banned Radio Artist"), 0.95, "radio:2hop_ytm", "same_eco", "cluster_1", "ban"),
@@ -661,6 +731,8 @@ def test_assemble_smart_radio_ratio_and_exclusions() -> None:
     radio_ids = {t.song.id for t in radio}
     assert "seed_vid_01" not in radio_ids
     assert "seed_dup_01" not in radio_ids
+    assert "fam_dup_001" not in radio_ids
+    assert "fam_dup_002" not in radio_ids
     assert not (radio_ids & existing_queue_ids)
     assert "fam_skip_01" not in radio_ids
     assert "new_skip_01" not in radio_ids
@@ -670,6 +742,7 @@ def test_assemble_smart_radio_ratio_and_exclusions() -> None:
     new_tracks = [t for t in radio if not t.is_familiar and t.song.id not in taste.heard_song_ids]
     assert len(new_tracks) == 12  # 80% of 15
     assert len(fam_tracks) == 3   # 20% of 15
+    assert all(t.song.id in taste.heard_song_ids for t in fam_tracks)
     # Familiar tracks should prefer matching cluster (cluster_1)
     assert {t.song.id for t in fam_tracks} == {"fam_ok_0001", "fam_ok_0002", "fam_ok_0003"}
 

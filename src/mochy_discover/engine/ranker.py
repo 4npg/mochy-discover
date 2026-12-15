@@ -767,6 +767,46 @@ def _build_discover_daily(
     )
 
 
+def _partition_ranked_tracks(
+    ranked: list[RankedTrack],
+    taste: TasteProfile,
+    blocked: set[str],
+    heard_keys: set[str],
+    excluded_ids: set[str],
+    excluded_keys: set[str],
+) -> tuple[list[RankedTrack], list[RankedTrack]]:
+    """Partition ranked tracks into (unheard, verified_heard_familiar), dropping unplayed duplicates."""
+    unheard: list[RankedTrack] = []
+    familiar: list[RankedTrack] = []
+    for t in ranked:
+        if t.song.id in excluded_ids:
+            continue
+        if _song_norm_artists(t.song) & blocked:
+            continue
+        ck = _song_track_key(t.song)
+        if ck in excluded_keys:
+            continue
+        if t.song.id in taste.heard_song_ids:
+            familiar.append(
+                RankedTrack(
+                    song=t.song,
+                    score=t.score,
+                    arm_id=t.arm_id,
+                    layer=t.layer,
+                    cluster_id=t.cluster_id,
+                    reason=t.reason,
+                    bpm=t.bpm,
+                    is_familiar=True,
+                )
+            )
+        elif t.is_familiar or ck in heard_keys:
+            # Drop unplayed alternate videoIds matching a heard song so familiar pools only use LibrarySongs.
+            continue
+        else:
+            unheard.append(t)
+    return unheard, familiar
+
+
 def _cluster_familiar_pool(
     cluster: TasteCluster,
     ranked_familiar: list[RankedTrack],
@@ -783,6 +823,8 @@ def _cluster_familiar_pool(
 
     candidates: dict[str, RankedTrack] = {}
     for t in ranked_familiar:
+        if t.song.id not in taste.heard_song_ids or t.song.id in taste.hard_skip_song_ids:
+            continue
         if t.cluster_id == cluster.id or (_song_norm_artists(t.song) & cluster_artists):
             candidates[t.song.id] = t
 
@@ -836,31 +878,14 @@ def assemble_daily_playlists(
     }
     heard_keys, skipped_keys = _heard_and_skipped_keys(taste, library)
 
-    unheard_ranked: list[RankedTrack] = []
-    ranked_familiar: list[RankedTrack] = []
-    for t in ranked:
-        if t.song.id in taste.hard_skip_song_ids:
-            continue
-        if _song_norm_artists(t.song) & blocked:
-            continue
-        ckey = _song_track_key(t.song)
-        if ckey in skipped_keys:
-            continue
-        if t.is_familiar or t.song.id in taste.heard_song_ids or ckey in heard_keys:
-            ranked_familiar.append(
-                RankedTrack(
-                    song=t.song,
-                    score=t.score,
-                    arm_id=t.arm_id,
-                    layer=t.layer,
-                    cluster_id=t.cluster_id,
-                    reason=t.reason,
-                    bpm=t.bpm,
-                    is_familiar=True,
-                )
-            )
-        else:
-            unheard_ranked.append(t)
+    unheard_ranked, ranked_familiar = _partition_ranked_tracks(
+        ranked=ranked,
+        taste=taste,
+        blocked=blocked,
+        heard_keys=heard_keys,
+        excluded_ids=set(taste.hard_skip_song_ids),
+        excluded_keys=skipped_keys,
+    )
 
     daily = _build_discover_daily(unheard_ranked, taste, cfg, now_ms)
     playlists: list[ManagedPlaylist] = [daily]
@@ -970,6 +995,10 @@ def assemble_smart_radio(
     heard_keys, skipped_keys = _heard_and_skipped_keys(taste, library)
     seed_key = _song_track_key(seed)
     excluded_ids = {seed.id, *existing_queue_ids, *taste.hard_skip_song_ids}
+    excluded_keys = {seed_key, *skipped_keys}
+    for qid in existing_queue_ids:
+        if qid in library.songs:
+            excluded_keys.add(_song_track_key(library.songs[qid].item))
 
     # Identify matching cluster for prioritizing familiar radio tracks.
     seed_artists = _song_norm_artists(seed)
@@ -980,31 +1009,14 @@ def assemble_smart_radio(
             break
     seed_lang = detect_script_language([seed.title], _song_lead_artist(seed))
 
-    new_candidates: list[RankedTrack] = []
-    fam_from_ranked: list[RankedTrack] = []
-    for t in ranked:
-        if t.song.id in excluded_ids:
-            continue
-        if _song_norm_artists(t.song) & blocked:
-            continue
-        ck = _song_track_key(t.song)
-        if ck == seed_key or ck in skipped_keys:
-            continue
-        if t.is_familiar or t.song.id in taste.heard_song_ids or ck in heard_keys:
-            fam_from_ranked.append(
-                RankedTrack(
-                    song=t.song,
-                    score=t.score,
-                    arm_id=t.arm_id,
-                    layer=t.layer,
-                    cluster_id=t.cluster_id,
-                    reason=t.reason,
-                    bpm=t.bpm,
-                    is_familiar=True,
-                )
-            )
-        else:
-            new_candidates.append(t)
+    new_candidates, fam_from_ranked = _partition_ranked_tracks(
+        ranked=ranked,
+        taste=taste,
+        blocked=blocked,
+        heard_keys=heard_keys,
+        excluded_ids=excluded_ids,
+        excluded_keys=excluded_keys,
+    )
 
     # Build cluster/language-prioritized familiar pool from library + ranked.
     matched_artists = (
@@ -1017,6 +1029,8 @@ def assemble_smart_radio(
     fam_scored: list[tuple[int, float, RankedTrack]] = []
     seen_fam_ids: set[str] = set()
     for t in fam_from_ranked:
+        if t.song.id not in taste.heard_song_ids:
+            continue
         seen_fam_ids.add(t.song.id)
         tier = (
             2
@@ -1036,7 +1050,7 @@ def assemble_smart_radio(
         if norms & blocked:
             continue
         ck = _song_track_key(song)
-        if ck == seed_key or ck in skipped_keys:
+        if ck in excluded_keys:
             continue
         if is_junk_track(song.title, song.music_video_type, DEFAULT_EXCLUDE_KEYWORDS):
             continue
