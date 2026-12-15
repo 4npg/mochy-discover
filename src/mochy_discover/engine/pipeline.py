@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 import random
+import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -347,6 +348,23 @@ async def run_refresh(
             store.close()
 
 
+def _has_pending_staged_readonly(db_path: Path) -> bool | None:
+    """Fast read-only check for pending staged playlists without triggering WAL/DDL setup."""
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        row = conn.execute(
+            "SELECT 1 FROM staged_playlists WHERE applied_at IS NULL LIMIT 1"
+        ).fetchone()
+        return row is not None
+    except (sqlite3.Error, ValueError):
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def run_apply_staged(
     data_dir: Path,
     restart: bool = False,
@@ -357,8 +375,19 @@ def run_apply_staged(
     base_dir = Path(data_dir)
     db_path = base_dir / "state.db"
 
-    if if_staged_only and not db_path.exists():
-        return (True, "No staged playlists pending.")
+    if if_staged_only and not restart:
+        if not db_path.exists():
+            return (True, "No staged playlists pending.")
+        ro_pending = _has_pending_staged_readonly(db_path)
+        if ro_pending is False:
+            return (True, "No staged playlists pending.")
+        if ro_pending is True:
+            cfg = load_config(base_dir)
+            status = probe_mochy_status(
+                cfg.mochy_library_path.parent, saved_exe=cfg.mochy_exe_path
+            )
+            if status.lock_held:
+                return (True, "Mochy Desktop is running; staged playlists remain pending.")
 
     store = StateStore(db_path)
     try:

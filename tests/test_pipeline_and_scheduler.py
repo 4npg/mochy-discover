@@ -512,9 +512,41 @@ def test_apply_if_staged_exits_immediately_when_nothing_pending(
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert ok is True
     assert "no staged" in msg.lower()
-    assert elapsed_ms < 100.0
+    assert elapsed_ms < 20.0
 
-    # Pending staged + Mochy running -> also exits immediately with ok=True without reading Library.json
+    # Steady-state idle: state.db exists with previously applied playlists (applied_at IS NOT NULL)
+    idle_dir, _ = _setup_workspace(tmp_path / "steady_idle")
+    with StateStore(idle_dir / "state.db") as idle_store:
+        idle_store.save_staged_playlists(
+            [
+                ManagedPlaylist(
+                    id=MANAGED_PLAYLIST_IDS[0],
+                    name="Discover Daily",
+                    description="Already applied",
+                    cover="bl",
+                    tracks=[_ranked(f"idle000{i:04d}", f"Track {i}", f"Artist {i}") for i in range(5)],
+                    generated_at_ms=1_797_300_000_000,
+                )
+            ],
+            now_ms=1_797_300_000_000,
+        )
+        idle_store.mark_staged_applied(1_797_300_010_000)
+
+    def _fail_unexpected(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Steady-state idle fast check must not open StateStore/config/probe")
+
+    with monkeypatch.context() as m:
+        m.setattr("mochy_discover.engine.pipeline.StateStore", _fail_unexpected)
+        m.setattr("mochy_discover.engine.pipeline.load_config", _fail_unexpected)
+        m.setattr("mochy_discover.engine.pipeline.probe_mochy_status", _fail_unexpected)
+        t_idle = time.perf_counter()
+        ok_idle, msg_idle = run_apply_staged(idle_dir, if_staged_only=True)
+        elapsed_idle_ms = (time.perf_counter() - t_idle) * 1000.0
+        assert ok_idle is True
+        assert "no staged" in msg_idle.lower()
+        assert elapsed_idle_ms < 20.0
+
+    # Pending staged + Mochy running -> exits via fast read-only check without opening StateStore
     data_dir, lib_path = _setup_workspace(tmp_path / "pending")
     original_bytes = lib_path.read_bytes()
     with StateStore(data_dir / "state.db") as store:
@@ -539,17 +571,17 @@ def test_apply_if_staged_exits_immediately_when_nothing_pending(
         ),
     )
 
-    def _fail_write(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("write_managed_playlists must not run while Mochy holds lock")
-
     with monkeypatch.context() as m:
-        m.setattr("mochy_discover.engine.pipeline.write_managed_playlists", _fail_write)
+        m.setattr("mochy_discover.engine.pipeline.StateStore", _fail_unexpected)
+        m.setattr("mochy_discover.engine.pipeline.write_managed_playlists", _fail_unexpected)
+        # Warm filesystem read of freshly written config.toml before timing steady-state latency
+        run_apply_staged(data_dir, if_staged_only=True)
         t1 = time.perf_counter()
         ok_busy, msg_busy = run_apply_staged(data_dir, if_staged_only=True)
         elapsed_busy_ms = (time.perf_counter() - t1) * 1000.0
         assert ok_busy is True
         assert "running" in msg_busy.lower()
-        assert elapsed_busy_ms < 100.0
+        assert elapsed_busy_ms < 20.0
     assert lib_path.read_bytes() == original_bytes
 
     # Explicit apply without --restart while running reports failure
@@ -570,6 +602,14 @@ def test_apply_if_staged_exits_immediately_when_nothing_pending(
     assert MANAGED_PLAYLIST_IDS[0] in [pl["id"] for pl in raw_after["playlists"]]
     with StateStore(data_dir / "state.db") as store:
         assert store.has_pending_staged() is False
+
+    # Subsequent tick after apply hits steady-state idle fast exit (<20ms)
+    t_post = time.perf_counter()
+    ok_post, msg_post = run_apply_staged(data_dir, if_staged_only=True)
+    elapsed_post_ms = (time.perf_counter() - t_post) * 1000.0
+    assert ok_post is True
+    assert "no staged" in msg_post.lower()
+    assert elapsed_post_ms < 20.0
 
 
 @pytest.mark.asyncio
@@ -702,10 +742,25 @@ def test_scheduler_xml_contains_atlogon_30s_daily_0730_and_30min_apply(tmp_path:
     assert "refresh --if-due" in xml_daily
     assert "PT30M" in xml_apply and "--if-staged" in xml_apply
 
-    # Both XML payloads must be structurally valid XML with expected Task Scheduler elements
+    # Both XML payloads must be structurally valid XML with strict Task Scheduler 1.2 XSD child order
     root_daily = ET.fromstring(xml_daily)
     root_apply = ET.fromstring(xml_apply)
     ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    logon_trig = root_daily.find(".//t:LogonTrigger", ns)
+    cal_trig = root_daily.find(".//t:CalendarTrigger", ns)
+    time_trig = root_apply.find(".//t:TimeTrigger", ns)
+    assert logon_trig is not None and cal_trig is not None and time_trig is not None
+    assert [el.tag.rsplit("}", 1)[-1] for el in logon_trig] == ["Enabled", "Delay"]
+    assert [el.tag.rsplit("}", 1)[-1] for el in cal_trig] == [
+        "StartBoundary",
+        "Enabled",
+        "ScheduleByDay",
+    ]
+    assert [el.tag.rsplit("}", 1)[-1] for el in time_trig] == [
+        "StartBoundary",
+        "Enabled",
+        "Repetition",
+    ]
     assert root_daily.find(".//t:LogonTrigger/t:Delay", ns).text == "PT30S"
     assert root_daily.find(".//t:CalendarTrigger/t:StartBoundary", ns).text.endswith("T07:30:00")
     assert root_apply.find(".//t:Repetition/t:Interval", ns).text == "PT30M"
@@ -798,16 +853,70 @@ def test_scheduler_install_remove_and_status_drive_schtasks(
     ok_absent, _ = remove_tasks()
     assert ok_absent is True
 
-    # Failed schtasks /Create returns (False, msg)
-    monkeypatch.setattr(
-        "mochy_discover.scheduler.subprocess.run",
-        lambda cmd, **_kw: subprocess.CompletedProcess(
-            cmd, 1, stdout="", stderr="ERROR: Invalid XML."
-        ),
-    )
+    # Failed schtasks /Create on first task returns (False, msg) with no rollback needed
+    first_fail_cmds: list[list[str]] = []
+
+    def _fail_first(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        first_fail_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: Invalid XML.")
+
+    monkeypatch.setattr("mochy_discover.scheduler.subprocess.run", _fail_first)
     ok_create_fail, msg_create_fail = install_tasks(tmp_path)
     assert ok_create_fail is False
     assert "invalid xml" in msg_create_fail.lower()
+    assert len(first_fail_cmds) == 1
+
+    # Partial failure: first task created, second fails -> rolls back first task via /Delete
+    partial_cmds: list[list[str]] = []
+
+    def _fail_second_with_rollback(
+        cmd: list[str], **_kw: Any
+    ) -> subprocess.CompletedProcess[str]:
+        partial_cmds.append(list(cmd))
+        action = cmd[1]
+        tn = cmd[cmd.index("/TN") + 1]
+        if action == "/Create" and tn == TASK_DAILY:
+            return subprocess.CompletedProcess(cmd, 0, stdout="SUCCESS\n", stderr="")
+        if action == "/Create" and tn == TASK_APPLY:
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="ERROR: Malformed apply task."
+            )
+        if action == "/Delete" and tn == TASK_DAILY:
+            return subprocess.CompletedProcess(cmd, 0, stdout="SUCCESS\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(
+        "mochy_discover.scheduler.subprocess.run", _fail_second_with_rollback
+    )
+    ok_partial, msg_partial = install_tasks(tmp_path)
+    assert ok_partial is False
+    assert TASK_APPLY in msg_partial
+    assert "rolled back" in msg_partial.lower() and TASK_DAILY in msg_partial
+    assert [(c[1], c[c.index("/TN") + 1]) for c in partial_cmds] == [
+        ("/Create", TASK_DAILY),
+        ("/Create", TASK_APPLY),
+        ("/Delete", TASK_DAILY),
+    ]
+
+    # Partial failure where rollback /Delete also fails surfaces both errors clearly
+    def _fail_second_and_rollback(
+        cmd: list[str], **_kw: Any
+    ) -> subprocess.CompletedProcess[str]:
+        action = cmd[1]
+        tn = cmd[cmd.index("/TN") + 1]
+        if action == "/Create" and tn == TASK_DAILY:
+            return subprocess.CompletedProcess(cmd, 0, stdout="SUCCESS\n", stderr="")
+        if action == "/Create" and tn == TASK_APPLY:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: Create boom.")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: Rollback denied.")
+
+    monkeypatch.setattr(
+        "mochy_discover.scheduler.subprocess.run", _fail_second_and_rollback
+    )
+    ok_rb_fail, msg_rb_fail = install_tasks(tmp_path)
+    assert ok_rb_fail is False
+    assert "create boom" in msg_rb_fail.lower()
+    assert "rollback failed" in msg_rb_fail.lower() and "rollback denied" in msg_rb_fail.lower()
 
     # Special XML characters in paths must escape cleanly
     special_dir = tmp_path / "Mochy & Discover <Test>"

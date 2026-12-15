@@ -129,12 +129,12 @@ def build_apply_task_xml(pythonw_path: Path, data_dir: Path) -> str:
     start_boundary = f"{date.today().isoformat()}T00:00:00"
     triggers_xml = (
         "    <TimeTrigger>\n"
+        f"      <StartBoundary>{start_boundary}</StartBoundary>\n"
+        "      <Enabled>true</Enabled>\n"
         "      <Repetition>\n"
         "        <Interval>PT30M</Interval>\n"
         "        <StopAtDurationEnd>false</StopAtDurationEnd>\n"
         "      </Repetition>\n"
-        f"      <StartBoundary>{start_boundary}</StartBoundary>\n"
-        "      <Enabled>true</Enabled>\n"
         "    </TimeTrigger>\n"
     )
     arguments = f'-m mochy_discover.cli --data-dir "{Path(data_dir)}" apply --if-staged'
@@ -174,6 +174,7 @@ def install_tasks(data_dir: Path, daily_time: str = "07:30") -> tuple[bool, str]
         (TASK_APPLY, build_apply_task_xml(pythonw, base_dir)),
     ]
 
+    created_tasks: list[str] = []
     for task_name, xml_content in task_specs:
         tmp_path: Path | None = None
         try:
@@ -187,7 +188,28 @@ def install_tasks(data_dir: Path, daily_time: str = "07:30") -> tuple[bool, str]
                 tmp_path = Path(fh.name)
             proc = _run_schtasks(["/Create", "/TN", task_name, "/XML", str(tmp_path), "/F"])
             if proc.returncode != 0:
-                return (False, f"Failed to install task {task_name}: {_format_proc_error(proc)}")
+                err_msg = _format_proc_error(proc)
+                rollback_failures: list[str] = []
+                for prev_name in reversed(created_tasks):
+                    rb_proc = _run_schtasks(["/Delete", "/TN", prev_name, "/F"])
+                    if rb_proc.returncode != 0:
+                        rollback_failures.append(
+                            f"{prev_name}: {_format_proc_error(rb_proc)}"
+                        )
+                if rollback_failures:
+                    return (
+                        False,
+                        f"Failed to install task {task_name}: {err_msg}. "
+                        f"Rollback failed for {', '.join(rollback_failures)}.",
+                    )
+                if created_tasks:
+                    return (
+                        False,
+                        f"Failed to install task {task_name}: {err_msg}. "
+                        f"Rolled back {', '.join(created_tasks)}.",
+                    )
+                return (False, f"Failed to install task {task_name}: {err_msg}")
+            created_tasks.append(task_name)
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
