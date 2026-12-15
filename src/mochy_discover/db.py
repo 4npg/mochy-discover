@@ -272,6 +272,43 @@ class StateStore:
                 (arm_id, float(alpha), float(beta), now_ms),
             )
 
+    def apply_feedback_updates(
+        self,
+        evaluated_rows: Iterable[tuple[int, str]],
+        arm_updates: dict[str, tuple[float, float]],
+        now_ms: int,
+    ) -> None:
+        """Atomically mark evaluated recommendations and persist updated bandit arms."""
+        eval_params = [(now_ms, outcome, int(row_id)) for row_id, outcome in evaluated_rows]
+        arm_params = [
+            (arm_id, float(alpha), float(beta), now_ms)
+            for arm_id, (alpha, beta) in arm_updates.items()
+        ]
+        if not eval_params and not arm_params:
+            return
+        with self._conn:
+            if eval_params:
+                self._conn.executemany(
+                    """
+                    UPDATE recommended_history
+                    SET evaluated_at = ?, outcome = ?
+                    WHERE id = ?
+                    """,
+                    eval_params,
+                )
+            if arm_params:
+                self._conn.executemany(
+                    """
+                    INSERT INTO bandit_arms (arm_id, alpha, beta, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(arm_id) DO UPDATE SET
+                        alpha = excluded.alpha,
+                        beta = excluded.beta,
+                        updated_at = excluded.updated_at
+                    """,
+                    arm_params,
+                )
+
     def all_arms(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT arm_id, alpha, beta, updated_at FROM bandit_arms ORDER BY arm_id ASC"

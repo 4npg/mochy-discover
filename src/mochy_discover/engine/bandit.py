@@ -73,6 +73,7 @@ def evaluate_feedback(
 
     arm_cache: dict[str, tuple[float, float]] = {}
     dirty_arms: set[str] = set()
+    evaluated_rows: list[tuple[int, str]] = []
     evaluated_count = 0
     liked_count = 0
     completed_count = 0
@@ -132,12 +133,11 @@ def evaluate_feedback(
 
         arm_cache[arm_id] = (alpha, beta)
         dirty_arms.add(arm_id)
-        store.mark_recommendation_evaluated(row_id, outcome, now_ms)
+        evaluated_rows.append((row_id, outcome))
         evaluated_count += 1
 
-    for arm_id in dirty_arms:
-        alpha, beta = arm_cache[arm_id]
-        store.update_arm(arm_id, alpha, beta, now_ms)
+    arm_updates = {arm_id: arm_cache[arm_id] for arm_id in dirty_arms}
+    store.apply_feedback_updates(evaluated_rows, arm_updates, now_ms)
 
     return {
         "evaluated": evaluated_count,

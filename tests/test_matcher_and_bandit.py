@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import sqlite3
 import unicodedata
 from pathlib import Path
 
@@ -295,5 +296,63 @@ def test_bandit_weekly_decay_and_sample_arm(tmp_path: Path) -> None:
     rng3 = random.Random(7)
     val_decayed = sample_arm(store, "cluster_1:bridge:v-ballad", rng3)
     assert 0.0 <= val_decayed <= 1.0
+
+    store.close()
+
+
+def test_bandit_feedback_persistence_is_atomic_on_db_error(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.db")
+    rec_ts = 1_797_000_000_000
+    now_ms = rec_ts + DAY_MS
+
+    s1 = _make_song("vid_atom_01", "Atomic Liked", duration=200)
+    s2 = _make_song("vid_atom_02", "Atomic Skipped", duration=200)
+    store.record_recommendations(
+        "mochy-discover-daily",
+        [
+            RankedTrack(s1, 0.9, "arm_atom_1", "same_eco", "cluster_1", "test"),
+            RankedTrack(s2, 0.7, "arm_atom_2", "fresh", "cluster_1", "test"),
+        ],
+        now_ms=rec_ts,
+    )
+    library = LibraryData(
+        raw={},
+        songs={
+            s1.id: LibrarySong(id=s1.id, item=s1, liked_at=rec_ts + 1_000),
+            s2.id: LibrarySong(id=s2.id, item=s2),
+        },
+        events=[],
+        skips=[SkipEvent(song_id=s2.id, artists=["Chuột Sấm Sét"], at=rec_ts + 2_000)],
+        playlists=[],
+    )
+
+    # Simulate an error when persisting to bandit_arms after recommended_history updates
+    with store._conn:
+        store._conn.execute(
+            """
+            CREATE TRIGGER abort_arm_insert
+            BEFORE INSERT ON bandit_arms
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated arm persistence failure');
+            END;
+            """
+        )
+
+    with pytest.raises(sqlite3.DatabaseError, match="simulated arm persistence failure"):
+        evaluate_feedback(library, store, now_ms)
+
+    # Neither recommended_history.evaluated_at nor bandit_arms may be partially committed
+    assert len(store.unevaluated_recommendations(14, now_ms)) == 2
+    assert store.get_arm("arm_atom_1") == (2.0, 2.0)
+    assert store.get_arm("arm_atom_2") == (2.0, 2.0)
+
+    # Once the transient DB error is gone, evaluation succeeds cleanly without lost rewards
+    with store._conn:
+        store._conn.execute("DROP TRIGGER abort_arm_insert;")
+    summary = evaluate_feedback(library, store, now_ms)
+    assert summary["evaluated"] == 2
+    assert store.unevaluated_recommendations(14, now_ms) == []
+    assert store.get_arm("arm_atom_1") == (3.5, 2.0)
+    assert store.get_arm("arm_atom_2") == (2.0, 3.0)
 
     store.close()
