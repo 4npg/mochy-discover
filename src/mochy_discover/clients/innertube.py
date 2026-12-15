@@ -232,6 +232,23 @@ def _is_album_page(page_type: str | None) -> bool:
     return page_type in _ALBUM_PAGE_TYPES
 
 
+def _is_artist_run(run: _Run) -> bool:
+    pt = run.page_type()
+    bid = run.browse_id() or ""
+    return _is_artist_page(pt) or (pt is None and bid.startswith("UC"))
+
+
+def _is_album_run(run: _Run) -> bool:
+    pt = run.page_type()
+    bid = run.browse_id() or ""
+    return _is_album_page(pt) or (pt is None and bid.startswith("MPREb_"))
+
+
+def _is_non_artist_browse_run(run: _Run) -> bool:
+    """Return True if a run carries a browseId for a non-artist page (album, playlist, etc.)."""
+    return run.browse_id() is not None and not _is_artist_run(run)
+
+
 def _parse_year(runs: list[_Run]) -> int | None:
     for run in reversed(runs):
         txt = run.text.strip()
@@ -326,15 +343,14 @@ def _parse_list_item(
     artists = [
         ArtistRef(name=r.text, id=r.browse_id())
         for r in all_runs
-        if _is_artist_page(r.page_type())
-        or (r.page_type() is None and (r.browse_id() or "").startswith("UC"))
+        if _is_artist_run(r)
     ]
     if not artists:
         for part in _split_by_separator(second_line):
             clean = [
                 ArtistRef(name=r.text, id=r.browse_id())
                 for r in _names_only(part)
-                if not _is_meta_token(r.text)
+                if not _is_meta_token(r.text) and not _is_non_artist_browse_run(r)
             ]
             if clean:
                 artists = clean
@@ -342,15 +358,7 @@ def _parse_list_item(
     if not artists and fallback_artist is not None and fallback_artist.name:
         artists = [fallback_artist]
 
-    album_run = next(
-        (
-            r
-            for r in all_runs
-            if _is_album_page(r.page_type())
-            or (r.page_type() is None and (r.browse_id() or "").startswith("MPREb_"))
-        ),
-        None,
-    )
+    album_run = next((r for r in all_runs if _is_album_run(r)), None)
     album = (
         AlbumRef(name=album_run.text, id=album_run.browse_id())
         if album_run is not None and album_run.browse_id() is not None
@@ -410,16 +418,20 @@ def _parse_two_row_item(renderer: dict[str, Any]) -> tuple[str, Any] | None:
         artists = [
             ArtistRef(name=r.text, id=r.browse_id())
             for r in parts
-            if r.browse_id() is not None and not r.browse_id().startswith("MPREb_")
+            if _is_artist_run(r)
         ]
         if not artists and subtitle:
-            first_clean = next((r for r in parts if not _is_meta_token(r.text)), None)
+            first_clean = next(
+                (
+                    r
+                    for r in parts
+                    if not _is_meta_token(r.text) and not _is_non_artist_browse_run(r)
+                ),
+                None,
+            )
             if first_clean is not None:
                 artists = [ArtistRef(name=first_clean.text, id=None)]
-        album_run = next(
-            (r for r in parts if (r.browse_id() or "").startswith("MPREb_")),
-            None,
-        )
+        album_run = next((r for r in parts if _is_album_run(r)), None)
         album = (
             AlbumRef(name=album_run.text, id=album_run.browse_id())
             if album_run is not None and album_run.browse_id() is not None

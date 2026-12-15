@@ -994,9 +994,11 @@ async def test_innertube_graceful_fallback_semaphore_and_http_lifecycle(
     real_sleep = asyncio.sleep
     in_flight = 0
     max_seen = 0
+    fail_call_count = 0
+    fail_paths: set[str] = set()
 
     async def slow_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal in_flight, max_seen
+        nonlocal in_flight, max_seen, fail_call_count
         if request.url.path == "/sw.js_data":
             raise httpx.ConnectError("sw.js_data unavailable", request=request)
         in_flight += 1
@@ -1004,7 +1006,14 @@ async def test_innertube_graceful_fallback_semaphore_and_http_lifecycle(
         try:
             await real_sleep(0.02)
             body = json.loads(request.content.decode("utf-8"))
-            if body.get("query") == "fail":
+            is_fail = (
+                body.get("query") == "fail"
+                or "fail" in str(body.get("browseId") or "").lower()
+                or "fail" in str(body.get("videoId") or "").lower()
+            )
+            if is_fail:
+                fail_call_count += 1
+                fail_paths.add(request.url.path)
                 raise httpx.ConnectError("network down", request=request)
             return httpx.Response(200, json={"contents": {}})
         finally:
@@ -1018,12 +1027,17 @@ async def test_innertube_graceful_fallback_semaphore_and_http_lifecycle(
             await asyncio.gather(*[client.search_songs(f"q{i}") for i in range(6)])
             assert max_seen == 2
 
+            cache_keys_before_failures = {
+                r["cache_key"]
+                for r in store._conn.execute("SELECT cache_key FROM api_cache").fetchall()
+            }
+
             monkeypatch.setattr(asyncio, "sleep", lambda _: _noop_async())
 
             # Network errors degrade gracefully without raising or caching
             assert await client.search_songs("fail") == []
             assert await client.search_playlists("fail") == []
-            assert await client.playlist_songs("PLfail") == []
+            assert await client.playlist_songs("VLPLfail") == []
             assert await client.watch_next("vidfail1234") == ([], None)
             assert await client.related_songs("MPTRt_fail") == []
             assert await client.artist_page("UCfail") == {
@@ -1032,6 +1046,19 @@ async def test_innertube_graceful_fallback_semaphore_and_http_lifecycle(
                 "albums": [],
                 "similar_artists": [],
             }
+
+            cache_keys_after_failures = {
+                r["cache_key"]
+                for r in store._conn.execute("SELECT cache_key FROM api_cache").fetchall()
+            }
+            assert fail_call_count == 18  # 6 endpoints * (1 initial + 2 retries)
+            assert fail_paths == {
+                "/youtubei/v1/search",
+                "/youtubei/v1/browse",
+                "/youtubei/v1/next",
+            }
+            assert cache_keys_after_failures == cache_keys_before_failures
+            assert not any("fail" in k.lower() for k in cache_keys_after_failures)
         assert caller_http.is_closed is False
         await caller_http.aclose()
 
@@ -1182,7 +1209,22 @@ async def test_innertube_watch_next_wrapper_automix_and_artist_fallback(
                                                                             _flex_col([{"text": "1.5M plays"}]),
                                                                         ],
                                                                     }
-                                                                }
+                                                                },
+                                                                {
+                                                                    "musicResponsiveListItemRenderer": {
+                                                                        "playlistItemData": {"videoId": "FallVid0002"},
+                                                                        "flexColumns": [
+                                                                            _flex_col([{"text": "Album Linked Only"}]),
+                                                                            _flex_col(
+                                                                                [
+                                                                                    {"text": "1.5M plays"},
+                                                                                    {"text": " • "},
+                                                                                    _album_run("Mini Album", "MPREb_min1"),
+                                                                                ]
+                                                                            ),
+                                                                        ],
+                                                                    }
+                                                                },
                                                             ]
                                                         }
                                                     },
@@ -1233,8 +1275,157 @@ async def test_innertube_watch_next_wrapper_automix_and_artist_fallback(
             art = await client.artist_page("UCminimal1")
             assert art["name"] == "Minimal Artist"
             assert art["songs"][0].artists == [ArtistRef(name="Minimal Artist", id="UCminimal1")]
+            assert art["songs"][1].id == "FallVid0002"
+            assert art["songs"][1].artists == [ArtistRef(name="Minimal Artist", id="UCminimal1")]
+            assert art["songs"][1].album == AlbumRef(name="Mini Album", id="MPREb_min1")
             assert art["albums"][0]["year"] == 2024
             assert art["albums"][0]["artists"] == [{"name": "Minimal Artist", "id": None}]
             assert art["similar_artists"] == [ArtistRef(name="Peer Artist", id="UCpeer999")]
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_innertube_retries_429_5xx_and_fast_fails_4xx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    attempts: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        q = body.get("query", "")
+        attempts[q] = attempts.get(q, 0) + 1
+        n = attempts[q]
+
+        if q == "retry-success":
+            if n == 1:
+                return httpx.Response(429, text="Too Many Requests")
+            if n == 2:
+                return httpx.Response(503, text="Backend Unavailable")
+            return httpx.Response(
+                200,
+                json={
+                    "contents": {
+                        "tabbedSearchResultsRenderer": {
+                            "tabs": [
+                                {
+                                    "tabRenderer": {
+                                        "content": {
+                                            "sectionListRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "musicShelfRenderer": {
+                                                            "contents": [
+                                                                _song_list_renderer(
+                                                                    video_id="RetryVid001",
+                                                                    title="Recovered Song",
+                                                                    artists=[("Artist", "UCart1")],
+                                                                    album=None,
+                                                                    duration_text="3:15",
+                                                                )
+                                                            ]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        if q == "bad-request":
+            return httpx.Response(400, json={"error": {"code": 400}})
+        if q == "always-500":
+            return httpx.Response(500, text="Internal Server Error")
+        if q == "album-only-unlinked":
+            return httpx.Response(
+                200,
+                json={
+                    "contents": {
+                        "tabbedSearchResultsRenderer": {
+                            "tabs": [
+                                {
+                                    "tabRenderer": {
+                                        "content": {
+                                            "sectionListRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "musicShelfRenderer": {
+                                                            "contents": [
+                                                                {
+                                                                    "musicResponsiveListItemRenderer": {
+                                                                        "playlistItemData": {"videoId": "NoArtVid001"},
+                                                                        "flexColumns": [
+                                                                            _flex_col([{"text": "Instrumental Cut"}]),
+                                                                            _flex_col(
+                                                                                [
+                                                                                    {"text": "1.5M plays"},
+                                                                                    {"text": " • "},
+                                                                                    _album_run("OST Album", "MPREb_ost1"),
+                                                                                ]
+                                                                            ),
+                                                                        ],
+                                                                    }
+                                                                }
+                                                            ]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected query: {q}")
+
+    store = StateStore(tmp_path / "state.db")
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = InnerTubeClient(store, http=http, visitor_data="CgtTest")
+
+            # 429 -> 503 -> 200 succeeds after 2 retries with exponential backoff
+            songs = await client.search_songs("retry-success")
+            assert len(songs) == 1
+            assert songs[0].id == "RetryVid001"
+            assert attempts["retry-success"] == 3
+            assert sleep_calls == [0.5, 1.0]
+
+            # 400 non-retryable fast-fails in 1 attempt with no backoff sleep and no caching
+            sleep_calls.clear()
+            assert await client.search_songs("bad-request") == []
+            assert attempts["bad-request"] == 1
+            assert sleep_calls == []
+
+            # 500 retries 2 times (3 attempts total) and degrades to [] without caching
+            assert await client.search_songs("always-500") == []
+            assert attempts["always-500"] == 3
+            assert sleep_calls == [0.5, 1.0]
+
+            # Verify neither failure wrote to api_cache
+            keys = {
+                r["cache_key"]
+                for r in store._conn.execute("SELECT cache_key FROM api_cache").fetchall()
+            }
+            assert not any("bad-request" in k or "always-500" in k for k in keys)
+
+            # Album-only second line without fallback_artist never misclassifies album as artist
+            no_art_songs = await client.search_songs("album-only-unlinked")
+            assert len(no_art_songs) == 1
+            assert no_art_songs[0].artists == []
+            assert no_art_songs[0].album == AlbumRef(name="OST Album", id="MPREb_ost1")
     finally:
         store.close()
