@@ -1,0 +1,445 @@
+"""SQLite StateStore for API caches, track matches, novelty ledger, bandit arms, and staging."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+from mochy_discover.models import ManagedPlaylist, RankedTrack, SongItem
+
+DAY_MS = 86_400_000
+WEEK_MS = 7 * DAY_MS
+DEFAULT_ALPHA = 2.0
+DEFAULT_BETA = 2.0
+WEEKLY_DECAY = 0.95
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS api_cache (
+    cache_key TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS track_matches (
+    source_key TEXT PRIMARY KEY,
+    video_id TEXT NOT NULL,
+    song_json TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recommended_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_id TEXT NOT NULL,
+    playlist_id TEXT NOT NULL,
+    arm TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    score REAL NOT NULL,
+    recommended_at INTEGER NOT NULL,
+    evaluated_at INTEGER,
+    outcome TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_recommended_history_vid_time
+    ON recommended_history (video_id, recommended_at);
+
+CREATE INDEX IF NOT EXISTS idx_recommended_history_eval_time
+    ON recommended_history (evaluated_at, recommended_at);
+
+CREATE TABLE IF NOT EXISTS bandit_arms (
+    arm_id TEXT PRIMARY KEY,
+    alpha REAL NOT NULL,
+    beta REAL NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS staged_playlists (
+    playlist_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    cover TEXT NOT NULL,
+    song_items_json TEXT NOT NULL,
+    generated_at INTEGER NOT NULL,
+    applied_at INTEGER,
+    sort_order INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS injected_songs (
+    video_id TEXT PRIMARY KEY,
+    first_injected_at INTEGER NOT NULL,
+    last_referenced_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+class StateStore:
+    """SQLite-backed state store with WAL mode enabled."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.db_path)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA foreign_keys=ON;")
+        self._conn.executescript(_SCHEMA_SQL)
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> StateStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------
+    # API Cache
+    # ------------------------------------------------------------------
+
+    def get_cache(self, key: str, now_ms: int) -> Any | None:
+        row = self._conn.execute(
+            "SELECT payload_json, expires_at FROM api_cache WHERE cache_key = ?",
+            (key,),
+        ).fetchone()
+        if row is None or int(row["expires_at"]) <= now_ms:
+            return None
+        return json.loads(row["payload_json"])
+
+    def set_cache(self, key: str, payload: Any, ttl_secs: int, now_ms: int) -> None:
+        expires_at = now_ms + int(ttl_secs * 1000)
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO api_cache (cache_key, payload_json, fetched_at, expires_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    fetched_at = excluded.fetched_at,
+                    expires_at = excluded.expires_at
+                """,
+                (key, payload_json, now_ms, expires_at),
+            )
+
+    # ------------------------------------------------------------------
+    # Track Matches
+    # ------------------------------------------------------------------
+
+    def get_track_match(
+        self, source_key: str, now_ms: int, ttl_days: int = 30
+    ) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            """
+            SELECT video_id, song_json, confidence, updated_at
+            FROM track_matches
+            WHERE source_key = ?
+            """,
+            (source_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        if int(row["updated_at"]) + ttl_days * DAY_MS <= now_ms:
+            return None
+        return {
+            "video_id": str(row["video_id"]),
+            "song": SongItem.from_mochy_dict(json.loads(row["song_json"])),
+            "confidence": float(row["confidence"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    def set_track_match(
+        self,
+        source_key: str,
+        video_id: str,
+        song: SongItem,
+        confidence: float,
+        now_ms: int,
+    ) -> None:
+        song_json = json.dumps(song.to_mochy_dict(), ensure_ascii=False)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO track_matches (source_key, video_id, song_json, confidence, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(source_key) DO UPDATE SET
+                    video_id = excluded.video_id,
+                    song_json = excluded.song_json,
+                    confidence = excluded.confidence,
+                    updated_at = excluded.updated_at
+                """,
+                (source_key, video_id, song_json, float(confidence), now_ms),
+            )
+
+    # ------------------------------------------------------------------
+    # Recommendation History & Novelty Ledger
+    # ------------------------------------------------------------------
+
+    def record_recommendations(
+        self, playlist_id: str, tracks: Iterable[RankedTrack], now_ms: int
+    ) -> None:
+        rows = [
+            (
+                t.song.id,
+                playlist_id,
+                t.arm_id,
+                t.reason,
+                float(t.score),
+                now_ms,
+            )
+            for t in tracks
+        ]
+        if not rows:
+            return
+        with self._conn:
+            self._conn.executemany(
+                """
+                INSERT INTO recommended_history
+                    (video_id, playlist_id, arm, reason, score, recommended_at, evaluated_at, outcome)
+                VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)
+                """,
+                rows,
+            )
+
+    def recent_recommended_ids(self, window_days: int, now_ms: int) -> set[str]:
+        cutoff = now_ms - int(window_days) * DAY_MS
+        rows = self._conn.execute(
+            "SELECT DISTINCT video_id FROM recommended_history WHERE recommended_at >= ?",
+            (cutoff,),
+        ).fetchall()
+        return {str(r["video_id"]) for r in rows}
+
+    def unevaluated_recommendations(self, window_days: int, now_ms: int) -> list[dict[str, Any]]:
+        cutoff = now_ms - int(window_days) * DAY_MS
+        rows = self._conn.execute(
+            """
+            SELECT id, video_id, playlist_id, arm, reason, score, recommended_at
+            FROM recommended_history
+            WHERE evaluated_at IS NULL AND recommended_at >= ?
+            ORDER BY id ASC
+            """,
+            (cutoff,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_recommendation_evaluated(
+        self, row_id: int, outcome: str, now_ms: int
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE recommended_history
+                SET evaluated_at = ?, outcome = ?
+                WHERE id = ?
+                """,
+                (now_ms, outcome, row_id),
+            )
+
+    # ------------------------------------------------------------------
+    # Thompson Sampling Bandit Arms
+    # ------------------------------------------------------------------
+
+    def get_arm(self, arm_id: str) -> tuple[float, float]:
+        row = self._conn.execute(
+            "SELECT alpha, beta FROM bandit_arms WHERE arm_id = ?",
+            (arm_id,),
+        ).fetchone()
+        if row is None:
+            return (DEFAULT_ALPHA, DEFAULT_BETA)
+        return (float(row["alpha"]), float(row["beta"]))
+
+    def update_arm(self, arm_id: str, alpha: float, beta: float, now_ms: int) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO bandit_arms (arm_id, alpha, beta, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(arm_id) DO UPDATE SET
+                    alpha = excluded.alpha,
+                    beta = excluded.beta,
+                    updated_at = excluded.updated_at
+                """,
+                (arm_id, float(alpha), float(beta), now_ms),
+            )
+
+    def all_arms(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT arm_id, alpha, beta, updated_at FROM bandit_arms ORDER BY arm_id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def decay_arms_if_due(self, now_ms: int) -> bool:
+        """Apply weekly 0.95 decay toward Beta(2, 2) prior when 7 days have elapsed."""
+        last_raw = self._get_meta("last_bandit_decay_ms")
+        if last_raw is None:
+            self._set_meta("last_bandit_decay_ms", str(now_ms))
+            return False
+
+        last_ms = int(last_raw)
+        if now_ms - last_ms < WEEK_MS:
+            return False
+
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE bandit_arms
+                SET alpha = ? + (alpha - ?) * ?,
+                    beta = ? + (beta - ?) * ?,
+                    updated_at = ?
+                """,
+                (
+                    DEFAULT_ALPHA,
+                    DEFAULT_ALPHA,
+                    WEEKLY_DECAY,
+                    DEFAULT_BETA,
+                    DEFAULT_BETA,
+                    WEEKLY_DECAY,
+                    now_ms,
+                ),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO meta (key, value) VALUES ('last_bandit_decay_ms', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (str(now_ms),),
+            )
+        return True
+
+    # ------------------------------------------------------------------
+    # Staged Playlists
+    # ------------------------------------------------------------------
+
+    def save_staged_playlists(
+        self, playlists: list[ManagedPlaylist], now_ms: int
+    ) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM staged_playlists")
+            for idx, pl in enumerate(playlists):
+                tracks_json = json.dumps(
+                    [t.to_dict() for t in pl.tracks], ensure_ascii=False
+                )
+                gen_at = pl.generated_at_ms or now_ms
+                self._conn.execute(
+                    """
+                    INSERT INTO staged_playlists
+                        (playlist_id, name, description, cover, song_items_json, generated_at, applied_at, sort_order)
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+                    """,
+                    (
+                        pl.id,
+                        pl.name,
+                        pl.description,
+                        pl.cover,
+                        tracks_json,
+                        gen_at,
+                        idx,
+                    ),
+                )
+
+    def load_staged_playlists(self) -> list[ManagedPlaylist]:
+        rows = self._conn.execute(
+            """
+            SELECT playlist_id, name, description, cover, song_items_json, generated_at
+            FROM staged_playlists
+            ORDER BY sort_order ASC, playlist_id ASC
+            """
+        ).fetchall()
+        playlists: list[ManagedPlaylist] = []
+        for r in rows:
+            raw_tracks = json.loads(r["song_items_json"])
+            tracks = [RankedTrack.from_dict(item) for item in raw_tracks]
+            playlists.append(
+                ManagedPlaylist(
+                    id=str(r["playlist_id"]),
+                    name=str(r["name"]),
+                    description=str(r["description"]),
+                    cover=str(r["cover"]),
+                    tracks=tracks,
+                    generated_at_ms=int(r["generated_at"]),
+                )
+            )
+        return playlists
+
+    def has_pending_staged(self) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM staged_playlists WHERE applied_at IS NULL LIMIT 1"
+        ).fetchone()
+        return row is not None
+
+    def mark_staged_applied(self, now_ms: int) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE staged_playlists SET applied_at = ? WHERE applied_at IS NULL",
+                (now_ms,),
+            )
+
+    # ------------------------------------------------------------------
+    # Injected Songs Ledger (for Reference-Safe GC)
+    # ------------------------------------------------------------------
+
+    def record_injected_songs(self, video_ids: Iterable[str], now_ms: int) -> None:
+        rows = [(vid, now_ms, now_ms) for vid in video_ids]
+        if not rows:
+            return
+        with self._conn:
+            self._conn.executemany(
+                """
+                INSERT INTO injected_songs (video_id, first_injected_at, last_referenced_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(video_id) DO UPDATE SET
+                    last_referenced_at = excluded.last_referenced_at
+                """,
+                rows,
+            )
+
+    def all_injected_song_ids(self) -> set[str]:
+        rows = self._conn.execute("SELECT video_id FROM injected_songs").fetchall()
+        return {str(r["video_id"]) for r in rows}
+
+    def remove_injected_songs(self, video_ids: Iterable[str]) -> None:
+        ids = [(vid,) for vid in video_ids]
+        if not ids:
+            return
+        with self._conn:
+            self._conn.executemany(
+                "DELETE FROM injected_songs WHERE video_id = ?",
+                ids,
+            )
+
+    # ------------------------------------------------------------------
+    # Meta helpers
+    # ------------------------------------------------------------------
+
+    def _get_meta(self, key: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = ?",
+            (key,),
+        ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def _set_meta(self, key: str, value: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+
+    def last_refresh_date(self) -> str | None:
+        return self._get_meta("last_refresh_date")
+
+    def set_last_refresh_date(self, date_str: str) -> None:
+        self._set_meta("last_refresh_date", date_str)
