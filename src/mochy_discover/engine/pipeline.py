@@ -17,9 +17,11 @@ from typing import Any, Literal
 
 from mochy_discover.clients.deezer import DeezerClient
 from mochy_discover.clients.innertube import InnerTubeClient
+from mochy_discover.clients.itunes import ITunesClient
 from mochy_discover.config import MANAGED_PLAYLIST_IDS, AppConfig, load_config, save_config
 from mochy_discover.db import StateStore, read_state_snapshot
 from mochy_discover.engine.bandit import evaluate_feedback
+from mochy_discover.engine.human_verify import verify_ranked_tracks
 from mochy_discover.engine.ranker import assemble_daily_playlists, assemble_smart_radio, rank_candidates
 from mochy_discover.engine.retrieval import retrieve_candidates, retrieve_radio_candidates
 from mochy_discover.engine.taste import build_taste_profile, normalize_artist_name
@@ -183,6 +185,7 @@ def _apply_to_library(
             playlists,
             saved_exe=cfg.mochy_exe_path,
             force=force,
+            daily_archive_keep=cfg.daily_archive_keep,
         )
         if ok:
             store.mark_staged_applied(int(time.time() * 1000))
@@ -192,7 +195,11 @@ def _apply_to_library(
         return (ok, msg)
 
     stats = write_managed_playlists(
-        cfg.mochy_library_path, backup_dir, store, playlists
+        cfg.mochy_library_path,
+        backup_dir,
+        store,
+        playlists,
+        daily_archive_keep=cfg.daily_archive_keep,
     )
     store.mark_staged_applied(int(time.time() * 1000))
     msg = (
@@ -247,23 +254,54 @@ async def run_refresh(
 
             deezer = DeezerClient(store)
             innertube = InnerTubeClient(store)
+            itunes = ITunesClient(store)
             try:
                 taste = await build_taste_profile(library, cfg, deezer, innertube, now_ms)
                 candidates = await retrieve_candidates(
                     taste, library, cfg, deezer, innertube, store, now_ms, rng
                 )
                 ranked = rank_candidates(candidates, taste, store, cfg, now_ms, rng)
-                playlists = assemble_daily_playlists(ranked, taste, library, cfg, now_ms, rng)
+                target_unheard = (
+                    max(0, int(cfg.playlist_size)) * (1 + max(0, int(cfg.max_daily_mixes))) + 25
+                )
+                verify_report = await verify_ranked_tracks(
+                    ranked, taste, cfg, deezer, itunes, target_unheard_count=target_unheard
+                )
+                logger.info(
+                    "Human verification: kept=%d unheard=%d dropped=%s circuit_broken=%s",
+                    len(verify_report.verified),
+                    verify_report.verified_unheard_count,
+                    verify_report.dropped_counts,
+                    verify_report.itunes_circuit_broken,
+                )
+                playlists = assemble_daily_playlists(
+                    verify_report.verified, taste, library, cfg, now_ms, rng
+                )
             finally:
                 await _close_client(deezer)
                 await _close_client(innertube)
+                await _close_client(itunes)
 
             daily_count = _discover_daily_count(playlists)
-            if daily_count < MIN_DISCOVER_DAILY_TRACKS:
-                msg = (
-                    f"Aborted refresh: Discover Daily yielded {daily_count} track(s) "
-                    f"(< {MIN_DISCOVER_DAILY_TRACKS}); preserved existing Library.json and staged playlists."
-                )
+            min_healthy = (
+                max(MIN_DISCOVER_DAILY_TRACKS, cfg.playlist_size // 2)
+                if cfg.playlist_size >= MIN_DISCOVER_DAILY_TRACKS
+                else MIN_DISCOVER_DAILY_TRACKS
+            )
+            if daily_count < MIN_DISCOVER_DAILY_TRACKS or (
+                verify_report.itunes_circuit_broken and daily_count < min_healthy
+            ):
+                if verify_report.itunes_circuit_broken and daily_count < min_healthy:
+                    msg = (
+                        f"Aborted refresh: iTunes circuit breaker cut Discover Daily to "
+                        f"{daily_count} track(s) (< {min_healthy}); preserved existing Library.json "
+                        "and staged playlists."
+                    )
+                else:
+                    msg = (
+                        f"Aborted refresh: Discover Daily yielded {daily_count} track(s) "
+                        f"(< {MIN_DISCOVER_DAILY_TRACKS}); preserved existing Library.json and staged playlists."
+                    )
                 logger.warning(msg)
                 return RefreshResult(
                     playlists=playlists,
@@ -570,6 +608,7 @@ async def run_smart_radio(
 
             deezer = DeezerClient(store)
             innertube = InnerTubeClient(store)
+            itunes = ITunesClient(store)
             try:
                 if seed_query is not None:
                     cleaned_seed = seed_query.strip()
@@ -588,8 +627,18 @@ async def run_smart_radio(
                     seed_song, taste, cfg, deezer, innertube, store, now_ms
                 )
                 ranked = rank_candidates(candidates, taste, store, cfg, now_ms, rng)
+                verify_report = await verify_ranked_tracks(
+                    ranked, taste, cfg, deezer, itunes, target_unheard_count=count + 10
+                )
+                logger.info(
+                    "Smart Radio human verification: kept=%d unheard=%d dropped=%s circuit_broken=%s",
+                    len(verify_report.verified),
+                    verify_report.verified_unheard_count,
+                    verify_report.dropped_counts,
+                    verify_report.itunes_circuit_broken,
+                )
                 radio_tracks = assemble_smart_radio(
-                    ranked,
+                    verify_report.verified,
                     seed_song,
                     taste,
                     library,
@@ -600,6 +649,7 @@ async def run_smart_radio(
             finally:
                 await _close_client(deezer)
                 await _close_client(innertube)
+                await _close_client(itunes)
 
             if not radio_tracks:
                 msg = f"No Smart Radio tracks could be generated from seed '{seed_song.title}'."

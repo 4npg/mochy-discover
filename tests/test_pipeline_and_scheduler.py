@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from mochy_discover.clients.itunes import ITunesSearchResult
 from mochy_discover.config import MANAGED_PLAYLIST_IDS, AppConfig, save_config
 from mochy_discover.db import StateStore
 from mochy_discover.engine.pipeline import (
@@ -216,6 +217,61 @@ class _StubDeezerClient:
     async def track_details(self, track_id: int) -> dict[str, Any] | None:
         return None
 
+    async def search_tracks(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        words = query.strip().split()
+        if len(words) < 2:
+            return []
+        return [
+            {
+                "id": 1000 + idx,
+                "title": " ".join(words[idx:]),
+                "artist": {"id": 101, "name": " ".join(words[:idx])},
+            }
+            for idx in range(1, min(len(words), limit + 1))
+        ]
+
+    async def artist_details(self, artist_id: int) -> dict[str, Any] | None:
+        return {"id": 101, "name": "Stub Artist", "nb_fan": 250, "nb_album": 8}
+
+
+class _StubITunesClient:
+    closed_count = 0
+
+    def __init__(self, store: StateStore, **_kwargs: Any) -> None:
+        self.store = store
+
+    async def __aenter__(self) -> _StubITunesClient:
+        return self
+
+    async def __aexit__(self, *_args: Any) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        type(self).closed_count += 1
+
+    async def search_songs(
+        self,
+        term: str,
+        *,
+        country: str = "VN",
+        limit: int = 5,
+        cache_only: bool = False,
+    ) -> ITunesSearchResult:
+        words = term.strip().split()
+        if not words:
+            return ITunesSearchResult(status="miss", results=[], country=country)
+        if len(words) == 1:
+            results = [{"trackName": words[0], "artistName": words[0]}]
+        else:
+            results = [
+                {
+                    "trackName": " ".join(words[idx:]),
+                    "artistName": " ".join(words[:idx]),
+                }
+                for idx in range(1, len(words))
+            ]
+        return ITunesSearchResult(status="hit", results=results, country=country)
+
 
 class _StubInnerTubeClient:
     closed_count = 0
@@ -310,8 +366,10 @@ async def test_refresh_stages_when_mochy_running_and_applies_when_stopped(
 
     _StubDeezerClient.closed_count = 0
     _StubInnerTubeClient.closed_count = 0
+    _StubITunesClient.closed_count = 0
     monkeypatch.setattr("mochy_discover.engine.pipeline.DeezerClient", _StubDeezerClient)
     monkeypatch.setattr("mochy_discover.engine.pipeline.InnerTubeClient", _StubInnerTubeClient)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.ITunesClient", _StubITunesClient)
 
     discovered_exe = Path(r"C:\Apps\Mochy\Mochy.exe")
     monkeypatch.setattr(
@@ -343,6 +401,7 @@ async def test_refresh_stages_when_mochy_running_and_applies_when_stopped(
     assert (data_dir / "logs" / "mochy-discover.log").exists()
     assert _StubDeezerClient.closed_count == 1
     assert _StubInnerTubeClient.closed_count == 1
+    assert _StubITunesClient.closed_count == 1
 
     # Case 2: fresh workspace where Mochy is stopped -> applies immediately
     data_dir_2, lib_path_2 = _setup_workspace(tmp_path / "stopped_case")
@@ -391,6 +450,12 @@ async def test_refresh_does_not_wipe_existing_playlists_on_total_api_outage(
         async def artist_related(self, artist_id: int, limit: int = 15) -> list[dict[str, Any]]:
             return []
 
+        async def search_tracks(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+            return []
+
+        async def artist_details(self, artist_id: int) -> dict[str, Any] | None:
+            return None
+
     class _DownInnerTube(_StubInnerTubeClient):
         async def search_songs(self, query: str, limit: int = 10, **_kwargs: Any) -> list[SongItem]:
             return []
@@ -404,8 +469,20 @@ async def test_refresh_does_not_wipe_existing_playlists_on_total_api_outage(
         async def artist_page(self, channel_id: str) -> dict[str, Any]:
             return {"name": "", "songs": [], "albums": [], "similar_artists": []}
 
+    class _DownITunes(_StubITunesClient):
+        async def search_songs(
+            self,
+            term: str,
+            *,
+            country: str = "VN",
+            limit: int = 5,
+            cache_only: bool = False,
+        ) -> ITunesSearchResult:
+            return ITunesSearchResult(status="miss", results=[], country=country)
+
     monkeypatch.setattr("mochy_discover.engine.pipeline.DeezerClient", _DownDeezer)
     monkeypatch.setattr("mochy_discover.engine.pipeline.InnerTubeClient", _DownInnerTube)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.ITunesClient", _DownITunes)
     monkeypatch.setattr(
         "mochy_discover.engine.pipeline.probe_mochy_status",
         lambda _dir, saved_exe=None: MochyStatus(
@@ -458,6 +535,7 @@ async def test_refresh_dry_run_and_only_if_due_today(
 
     monkeypatch.setattr("mochy_discover.engine.pipeline.DeezerClient", _StubDeezerClient)
     monkeypatch.setattr("mochy_discover.engine.pipeline.InnerTubeClient", _StubInnerTubeClient)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.ITunesClient", _StubITunesClient)
     monkeypatch.setattr(
         "mochy_discover.engine.pipeline.probe_mochy_status",
         lambda _dir, saved_exe=None: MochyStatus(
@@ -491,6 +569,7 @@ async def test_refresh_dry_run_and_only_if_due_today(
 
     monkeypatch.setattr("mochy_discover.engine.pipeline.DeezerClient", _should_not_run)
     monkeypatch.setattr("mochy_discover.engine.pipeline.InnerTubeClient", _should_not_run)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.ITunesClient", _should_not_run)
     second_res = await run_refresh(data_dir, only_if_due_today=True)
     assert second_res.skipped_already_ran is True
     assert second_res.applied is False
@@ -645,6 +724,7 @@ async def test_run_smart_radio_idle_guard_and_queue_pagination(
     monkeypatch.setattr("mochy_discover.engine.pipeline.MochyMcpClient", _FakeMcp)
     monkeypatch.setattr("mochy_discover.engine.pipeline.DeezerClient", _StubDeezerClient)
     monkeypatch.setattr("mochy_discover.engine.pipeline.InnerTubeClient", _StubInnerTubeClient)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.ITunesClient", _StubITunesClient)
 
     # Idle playback with no --seed must raise clear error prompting user
     with pytest.raises((RuntimeError, ValueError), match="seed"):
@@ -936,8 +1016,10 @@ async def test_refresh_no_apply_restart_close_to_tray_and_client_cleanup_on_erro
 
     _StubDeezerClient.closed_count = 0
     _StubInnerTubeClient.closed_count = 0
+    _StubITunesClient.closed_count = 0
     monkeypatch.setattr("mochy_discover.engine.pipeline.DeezerClient", _StubDeezerClient)
     monkeypatch.setattr("mochy_discover.engine.pipeline.InnerTubeClient", _StubInnerTubeClient)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.ITunesClient", _StubITunesClient)
     monkeypatch.setattr(
         "mochy_discover.engine.pipeline.probe_mochy_status",
         lambda _dir, saved_exe=None: MochyStatus(
@@ -986,6 +1068,7 @@ async def test_refresh_no_apply_restart_close_to_tray_and_client_cleanup_on_erro
     # Clients are closed even if retrieval raises mid-pipeline
     _StubDeezerClient.closed_count = 0
     _StubInnerTubeClient.closed_count = 0
+    _StubITunesClient.closed_count = 0
 
     async def _boom(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("boom during retrieval")
@@ -995,6 +1078,7 @@ async def test_refresh_no_apply_restart_close_to_tray_and_client_cleanup_on_erro
         await run_refresh(data_dir, force=True)
     assert _StubDeezerClient.closed_count == 1
     assert _StubInnerTubeClient.closed_count == 1
+    assert _StubITunesClient.closed_count == 1
 
 
 @pytest.mark.asyncio
@@ -1018,9 +1102,11 @@ async def test_smart_radio_explicit_seed_end_position_and_cleanup_on_failure(
 
     _StubDeezerClient.closed_count = 0
     _StubInnerTubeClient.closed_count = 0
+    _StubITunesClient.closed_count = 0
     monkeypatch.setattr("mochy_discover.engine.pipeline.MochyMcpClient", _SeedMcp)
     monkeypatch.setattr("mochy_discover.engine.pipeline.DeezerClient", _StubDeezerClient)
     monkeypatch.setattr("mochy_discover.engine.pipeline.InnerTubeClient", _StubInnerTubeClient)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.ITunesClient", _StubITunesClient)
 
     tracks, _ = await run_smart_radio(
         data_dir, seed_query="Wren Evans Tò Te", count=8, position="end"
@@ -1030,6 +1116,7 @@ async def test_smart_radio_explicit_seed_end_position_and_cleanup_on_failure(
     assert add_call[1] == "end"
     assert _StubDeezerClient.closed_count == 1
     assert _StubInnerTubeClient.closed_count == 1
+    assert _StubITunesClient.closed_count == 1
 
     with StateStore(data_dir / "state.db") as store:
         new_count = sum(1 for t in tracks if not t.is_familiar)
@@ -1042,11 +1129,13 @@ async def test_smart_radio_explicit_seed_end_position_and_cleanup_on_failure(
 
     _StubDeezerClient.closed_count = 0
     _EmptySearchInnerTube.closed_count = 0
+    _StubITunesClient.closed_count = 0
     monkeypatch.setattr("mochy_discover.engine.pipeline.InnerTubeClient", _EmptySearchInnerTube)
     with pytest.raises(RuntimeError, match="No matching YouTube Music track"):
         await run_smart_radio(data_dir, seed_query="NonExistentTrackXYZ", count=5)
     assert _StubDeezerClient.closed_count == 1
     assert _EmptySearchInnerTube.closed_count == 1
+    assert _StubITunesClient.closed_count == 1
 
 
 def test_run_play_playlist_falls_back_to_library_when_staged_is_partial(
@@ -1141,4 +1230,331 @@ def test_run_play_playlist_falls_back_to_library_when_staged_is_partial(
     assert selected_fresh.id == MANAGED_PLAYLIST_IDS[1]
     assert pushed == [[mix1_song.id]]
     assert {p.name for p in fresh_data_dir.iterdir()} == {"config.toml"}
+
+
+@pytest.mark.asyncio
+async def test_refresh_filters_ai_spam_tracks_and_archives_old_daily_on_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir, lib_path = _setup_workspace(tmp_path, include_existing_managed=True)
+    raw_lib = json.loads(lib_path.read_text(encoding="utf-8"))
+    for idx in range(3):
+        vid = f"oldmix{idx:04d}"
+        raw_lib["songs"][vid] = {
+            "id": vid,
+            "item": {
+                "id": vid,
+                "title": f"Old Mix {idx}",
+                "artists": [{"name": f"Old Mix Artist {idx}", "id": None}],
+                "album": None,
+                "duration": 200,
+                "thumbnail": "",
+                "explicit": False,
+                "musicVideoType": "MUSIC_VIDEO_TYPE_ATV",
+            },
+            "likedAt": None,
+            "lastPlayedAt": None,
+            "playCount": 0,
+            "listenedMs": 0,
+        }
+    raw_lib["playlists"].append(
+        {
+            "id": MANAGED_PLAYLIST_IDS[1],
+            "name": "Daily Mix 1",
+            "createdAt": 1_797_100_000_000,
+            "songIds": [f"oldmix{idx:04d}" for idx in range(3)],
+            "isPinned": True,
+            "cover": "gt",
+            "description": "Existing mix 1",
+        }
+    )
+    lib_path.write_text(json.dumps(raw_lib, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    class _AiFilterDeezer(_StubDeezerClient):
+        async def artist_related(self, artist_id: int, limit: int = 15) -> list[dict[str, Any]]:
+            return []
+
+        async def search_tracks(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+            lowered = query.lower()
+            if "nguyên r&b" in lowered or "nguyen r&b" in lowered:
+                return [
+                    {
+                        "id": 9001,
+                        "title": "Lệ Đắng",
+                        "artist": {"id": 901, "name": "Nguyên R&B"},
+                    }
+                ]
+            if "v-ballad" in lowered:
+                return []
+            return await super().search_tracks(query, limit=limit)
+
+        async def search_artist(self, name: str) -> dict[str, Any] | None:
+            lowered = name.strip().lower()
+            if lowered == "v-ballad":
+                return None
+            if lowered == "nguyên r&b":
+                return {"id": 901, "name": "Nguyên R&B"}
+            return {"id": 101, "name": name}
+
+        async def artist_details(self, artist_id: int) -> dict[str, Any] | None:
+            if artist_id == 901:
+                return {"id": 901, "name": "Nguyên R&B", "nb_fan": 0, "nb_album": 23}
+            return {"id": 101, "name": "Artist Ok", "nb_fan": 200, "nb_album": 8}
+
+    class _AiFilterInnerTube(_StubInnerTubeClient):
+        async def search_songs(self, query: str, limit: int = 10, **_kwargs: Any) -> list[SongItem]:
+            return []
+
+        async def related_songs(self, related_browse_id: str) -> list[SongItem]:
+            return []
+
+        async def artist_page(self, channel_id: str) -> dict[str, Any]:
+            return {"name": "", "songs": [], "albums": [], "similar_artists": []}
+
+        async def watch_next(self, video_id: str) -> tuple[list[SongItem], str | None]:
+            songs = [
+                _song("okvid00001", "Legit Song 1", "Artist Ok"),
+                _song("okvid00002", "Legit Song 2", "Artist Ok 2"),
+                _song("okvid00003", "Legit Song 3", "Artist Ok 3"),
+                _song("okvid00004", "Legit Song 4", "Artist Ok 4"),
+                _song("okvid00005", "Legit Song 5", "Artist Ok 5"),
+                _song("okvid00006", "Legit Song 6", "Artist Ok 6"),
+                _song("aispam0001", "Lệ Đắng", "Nguyên R&B"),
+                _song("aispam0002", "Nỗi Buồn AI", "V-Ballad"),
+            ]
+            return (songs, None)
+
+    class _AiFilterITunes(_StubITunesClient):
+        async def search_songs(
+            self,
+            term: str,
+            *,
+            country: str = "VN",
+            limit: int = 5,
+            cache_only: bool = False,
+        ) -> ITunesSearchResult:
+            lowered = term.lower()
+            if "v-ballad" in lowered or "nguyên r&b" in lowered:
+                return ITunesSearchResult(status="miss", results=[], country=country)
+            return await super().search_songs(
+                term, country=country, limit=limit, cache_only=cache_only
+            )
+
+    monkeypatch.setattr("mochy_discover.engine.pipeline.DeezerClient", _AiFilterDeezer)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.InnerTubeClient", _AiFilterInnerTube)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.ITunesClient", _AiFilterITunes)
+    monkeypatch.setattr(
+        "mochy_discover.engine.pipeline.probe_mochy_status",
+        lambda _dir, saved_exe=None: MochyStatus(
+            running=False, pid=None, exe_path=saved_exe, lock_held=False
+        ),
+    )
+
+    res = await run_refresh(data_dir)
+    assert res.applied is True
+    assert res.staged is False
+
+    generated_ids = {t.song.id for pl in res.playlists for t in pl.tracks}
+    assert "aispam0001" not in generated_ids
+    assert "aispam0002" not in generated_ids
+    assert "okvid00001" in generated_ids
+
+    raw_after = json.loads(lib_path.read_text(encoding="utf-8"))
+    assert "aispam0001" not in raw_after["songs"]
+    assert "aispam0002" not in raw_after["songs"]
+
+    playlists_after = raw_after["playlists"]
+    archives = [
+        pl for pl in playlists_after if str(pl["id"]).startswith("mochy-discover-archive-daily-")
+    ]
+    assert len(archives) == 1
+    assert archives[0]["isPinned"] is False
+    assert archives[0]["songIds"] == [f"olddaily{i:03d}" for i in range(5)]
+
+    mix1_entries = [pl for pl in playlists_after if pl["id"] == MANAGED_PLAYLIST_IDS[1]]
+    assert len(mix1_entries) == 1
+    assert mix1_entries[0]["isPinned"] is True
+    assert mix1_entries[0]["songIds"] != [f"oldmix{idx:04d}" for idx in range(3)]
+    assert not any(
+        str(pl["id"]).startswith("mochy-discover-archive-mix") for pl in playlists_after
+    )
+    assert any(pl["id"] == "user-pl-1" for pl in playlists_after)
+
+
+@pytest.mark.asyncio
+async def test_refresh_aborts_safely_when_itunes_circuit_breaker_cuts_daily_below_half_playlist_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    lib_path = tmp_path / "Mochy" / "Library.json"
+    _write_sample_library(lib_path, include_existing_managed=True)
+    save_config(
+        data_dir,
+        AppConfig(mochy_library_path=lib_path, playlist_size=25, max_daily_mixes=2),
+    )
+    original_lib_bytes = lib_path.read_bytes()
+
+    prior_staged = ManagedPlaylist(
+        id=MANAGED_PLAYLIST_IDS[0],
+        name="Discover Daily",
+        description="Previous valid batch",
+        cover="bl",
+        tracks=[_ranked(f"priordly{i:03d}", f"Prior {i}", f"Artist {i}") for i in range(6)],
+        generated_at_ms=1_797_200_000_000,
+    )
+    with StateStore(data_dir / "state.db") as store:
+        store.save_staged_playlists([prior_staged], now_ms=1_797_200_000_000)
+
+    class _BreakerDeezer(_StubDeezerClient):
+        async def artist_related(self, artist_id: int, limit: int = 15) -> list[dict[str, Any]]:
+            return []
+
+    class _BreakerInnerTube(_StubInnerTubeClient):
+        async def search_songs(self, query: str, limit: int = 10, **_kwargs: Any) -> list[SongItem]:
+            return []
+
+        async def related_songs(self, related_browse_id: str) -> list[SongItem]:
+            return []
+
+        async def artist_page(self, channel_id: str) -> dict[str, Any]:
+            return {"name": "", "songs": [], "albums": [], "similar_artists": []}
+
+        async def watch_next(self, video_id: str) -> tuple[list[SongItem], str | None]:
+            songs = [
+                _song(f"cbvid{idx:05d}", f"Breaker Song {idx}", f"CB Artist {idx}")
+                for idx in range(1, 13)
+            ]
+            return (songs, None)
+
+    class _BreakerITunes(_StubITunesClient):
+        hit_terms: list[str] = []
+
+        async def search_songs(
+            self,
+            term: str,
+            *,
+            country: str = "VN",
+            limit: int = 5,
+            cache_only: bool = False,
+        ) -> ITunesSearchResult:
+            if cache_only:
+                return ITunesSearchResult(status="error", results=[], country=country)
+            if len(type(self).hit_terms) < 6:
+                type(self).hit_terms.append(term)
+                return await super().search_songs(
+                    term, country=country, limit=limit, cache_only=cache_only
+                )
+            return ITunesSearchResult(status="error", results=[], country=country)
+
+    _BreakerITunes.hit_terms = []
+    monkeypatch.setattr("mochy_discover.engine.pipeline.DeezerClient", _BreakerDeezer)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.InnerTubeClient", _BreakerInnerTube)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.ITunesClient", _BreakerITunes)
+    monkeypatch.setattr(
+        "mochy_discover.engine.pipeline.probe_mochy_status",
+        lambda _dir, saved_exe=None: MochyStatus(
+            running=False, pid=None, exe_path=saved_exe, lock_held=False
+        ),
+    )
+
+    res = await run_refresh(data_dir)
+    assert res.applied is False
+    assert res.staged is False
+    assert "circuit breaker" in res.message.lower() or "abort" in res.message.lower()
+    assert lib_path.read_bytes() == original_lib_bytes
+
+    with StateStore(data_dir / "state.db") as store:
+        assert store.has_pending_staged() is True
+        kept = store.load_staged_playlists()
+        assert [t.song.id for t in kept[0].tracks] == [f"priordly{i:03d}" for i in range(6)]
+        assert store.last_refresh_date() is None
+
+
+@pytest.mark.asyncio
+async def test_smart_radio_filters_ai_candidates_via_human_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir, _ = _setup_workspace(tmp_path)
+
+    class _RadioFilterMcp:
+        calls: list[tuple[str, Any]] = []
+
+        def now_playing(self) -> dict[str, Any]:
+            return {
+                "status": "playing",
+                "track": {
+                    "video_id": "seedvid0001",
+                    "title": "Tò Te",
+                    "artists": ["Wren Evans"],
+                },
+            }
+
+        def queue_list(self, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+            return {"items": [], "total": 0, "offset": 0}
+
+        def queue_add_batch(
+            self, video_ids: list[str], position: str = "next", batch_size: int = 5
+        ) -> list[dict[str, Any]]:
+            type(self).calls.append(("queue_add_batch", list(video_ids)))
+            return [{"added": len(video_ids)}]
+
+    class _RadioFilterDeezer(_StubDeezerClient):
+        async def artist_related(self, artist_id: int, limit: int = 15) -> list[dict[str, Any]]:
+            return []
+
+        async def search_tracks(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+            if "ndmt" in query.lower():
+                return [
+                    {
+                        "id": 9101,
+                        "title": "Spam Beat",
+                        "artist": {"id": 910, "name": "NDMT"},
+                    }
+                ]
+            return await super().search_tracks(query, limit=limit)
+
+        async def search_artist(self, name: str) -> dict[str, Any] | None:
+            if name.strip().lower() == "ndmt":
+                return {"id": 910, "name": "NDMT"}
+            return {"id": 101, "name": name}
+
+        async def artist_details(self, artist_id: int) -> dict[str, Any] | None:
+            if artist_id == 910:
+                return {"id": 910, "name": "NDMT", "nb_fan": 0, "nb_album": 15}
+            return {"id": 101, "name": "Human Radio", "nb_fan": 250, "nb_album": 8}
+
+    class _RadioFilterInnerTube(_StubInnerTubeClient):
+        async def search_songs(self, query: str, limit: int = 10, **_kwargs: Any) -> list[SongItem]:
+            return []
+
+        async def related_songs(self, related_browse_id: str) -> list[SongItem]:
+            return []
+
+        async def artist_page(self, channel_id: str) -> dict[str, Any]:
+            return {"name": "", "songs": [], "albums": [], "similar_artists": []}
+
+        async def watch_next(self, video_id: str) -> tuple[list[SongItem], str | None]:
+            songs = [
+                _song(f"okrad{idx:05d}", f"Human Radio Song {idx}", f"Human Radio {idx}")
+                for idx in range(1, 6)
+            ] + [
+                _song("airad00001", "Spam Beat", "NDMT"),
+                _song("airad00002", "Neon Dreams (Suno)", "AI Producer"),
+            ]
+            return (songs, None)
+
+    _RadioFilterMcp.calls.clear()
+    _StubITunesClient.closed_count = 0
+    monkeypatch.setattr("mochy_discover.engine.pipeline.MochyMcpClient", _RadioFilterMcp)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.DeezerClient", _RadioFilterDeezer)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.InnerTubeClient", _RadioFilterInnerTube)
+    monkeypatch.setattr("mochy_discover.engine.pipeline.ITunesClient", _StubITunesClient)
+
+    tracks, _msg = await run_smart_radio(data_dir, seed_query=None, count=10, position="next")
+    pushed_ids = [t.song.id for t in tracks]
+    assert "airad00001" not in pushed_ids
+    assert "airad00002" not in pushed_ids
+    assert all(f"okrad{idx:05d}" in pushed_ids for idx in range(1, 6))
+    assert _RadioFilterMcp.calls == [("queue_add_batch", pushed_ids)]
+    assert _StubITunesClient.closed_count == 1
 
