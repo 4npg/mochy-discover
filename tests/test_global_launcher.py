@@ -132,3 +132,103 @@ def test_install_script_fails_when_target_dir_missing(tmp_path: Path):
     proc = _run_ps(script, "-TargetDir", str(missing_dir))
     assert proc.returncode == 1
     assert "Target directory does not exist" in (proc.stderr + proc.stdout)
+
+
+def test_install_script_autodetects_user_path_scripts_and_fails_when_absent(tmp_path: Path):
+    script = _repo_root() / "scripts" / "install-global.ps1"
+    fallback_scripts = tmp_path / "CustomPython314" / "Scripts"
+    fallback_scripts.mkdir(parents=True)
+
+    # Fails cleanly when User PATH has no Python Scripts candidate
+    empty_proc = _run_ps(script, "-UserPathOverride", "")
+    assert empty_proc.returncode == 1
+    assert "Python Scripts" in (empty_proc.stderr + empty_proc.stdout)
+
+    unrelated_dir = tmp_path / "other" / "bin"
+    unrelated_dir.mkdir(parents=True)
+    miss_proc = _run_ps(script, "-UserPathOverride", str(unrelated_dir))
+    assert miss_proc.returncode == 1
+
+    # Auto-detects matching *Python*\Scripts entry on User PATH override and uninstalls cleanly
+    install_proc = _run_ps(script, "-UserPathOverride", f"{unrelated_dir};{fallback_scripts}")
+    assert install_proc.returncode == 0, install_proc.stderr + install_proc.stdout
+    installed = fallback_scripts / "mochy-discover.exe"
+    assert installed.exists()
+
+    uninstall_proc = _run_ps(script, "-Uninstall", "-UserPathOverride", str(fallback_scripts))
+    assert uninstall_proc.returncode == 0, uninstall_proc.stderr + uninstall_proc.stdout
+    assert not installed.exists()
+
+
+def test_copied_launcher_runtime_sys_executable_and_scheduler_pythonw_stay_in_venv(tmp_path: Path):
+    import json
+
+    venv_exe = _repo_root() / ".venv" / "Scripts" / "mochy-discover.exe"
+    if not venv_exe.exists():
+        pytest.skip(".venv launcher not present")
+    target_dir = tmp_path / "bin"
+    target_dir.mkdir()
+    copied = target_dir / "mochy-discover.exe"
+    shutil.copy2(venv_exe, copied)
+
+    probe_dir = tmp_path / "probe_site"
+    probe_dir.mkdir()
+    probe_out = tmp_path / "probe.json"
+    (probe_dir / "sitecustomize.py").write_text(
+        "import json, os, pathlib, sys\n"
+        "from mochy_discover.scheduler import _resolve_pythonw_path\n"
+        "out = os.environ.get('MOCHY_LAUNCHER_PROBE_OUT')\n"
+        "if out:\n"
+        "    pathlib.Path(out).write_text(\n"
+        "        json.dumps({'exe': sys.executable, 'pythonw': str(_resolve_pythonw_path())}),\n"
+        "        encoding='utf-8',\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(probe_dir),
+        "MOCHY_LAUNCHER_PROBE_OUT": str(probe_out),
+    }
+    proc = subprocess.run(
+        [str(copied), "--version"],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    data = json.loads(probe_out.read_text(encoding="utf-8"))
+    expected_scripts = (_repo_root() / ".venv" / "Scripts").resolve()
+    assert Path(data["exe"]).resolve() == expected_scripts / "python.exe"
+    assert Path(data["pythonw"]).resolve() == expected_scripts / "pythonw.exe"
+
+
+def test_install_script_resolves_relative_target_dir_against_powershell_pwd(tmp_path: Path):
+    script = _repo_root() / "scripts" / "install-global.ps1"
+    subdir = tmp_path / "ps-cwd"
+    rel_target = subdir / "rel-bin"
+    rel_target.mkdir(parents=True)
+
+    # Start powershell in tmp_path (.NET CurrentDirectory == tmp_path), then Set-Location into subdir
+    ps_cmd = (
+        f"Set-Location -LiteralPath '{subdir}'; "
+        f"& '{script}' -TargetDir '.\\rel-bin'; "
+        "exit $LASTEXITCODE"
+    )
+    proc = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert (rel_target / "mochy-discover.exe").exists()
+    assert not (tmp_path / "rel-bin" / "mochy-discover.exe").exists()

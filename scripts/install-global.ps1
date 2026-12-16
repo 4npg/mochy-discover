@@ -1,7 +1,9 @@
+[CmdletBinding()]
 param(
     [switch]$Uninstall,
     [string]$TargetDir = "",
-    [string]$RepoRoot = ""
+    [string]$RepoRoot = "",
+    [string]$UserPathOverride = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,7 +11,8 @@ $ErrorActionPreference = "Stop"
 function Resolve-RepoRoot {
     param([string]$Override)
     if (-not [string]::IsNullOrWhiteSpace($Override)) {
-        return $Override
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Override.Trim().Trim('"'))
+        return (Normalize-DirPath $resolved)
     }
     return (Split-Path -Parent $PSScriptRoot)
 }
@@ -37,18 +40,27 @@ function Normalize-DirPath {
 function Resolve-TargetScriptsDir {
     param(
         [string]$ExplicitDir,
-        [string]$VenvPython
+        [string]$VenvPython,
+        [bool]$UseUserPathOverride,
+        [string]$UserPathValue
     )
 
     if (-not [string]::IsNullOrWhiteSpace($ExplicitDir)) {
-        if (-not (Test-Path -LiteralPath $ExplicitDir -PathType Container)) {
+        $trimmedExplicit = $ExplicitDir.Trim().Trim('"')
+        if (-not (Test-Path -LiteralPath $trimmedExplicit -PathType Container)) {
             [Console]::Error.WriteLine("Target directory does not exist: $ExplicitDir")
             exit 1
         }
-        return (Normalize-DirPath $ExplicitDir)
+        $providerPath = (Resolve-Path -LiteralPath $trimmedExplicit).ProviderPath
+        return (Normalize-DirPath $providerPath)
     }
 
-    $userPathRaw = [Environment]::GetEnvironmentVariable("Path", "User")
+    if ($UseUserPathOverride) {
+        $userPathRaw = $UserPathValue
+    } else {
+        $userPathRaw = [Environment]::GetEnvironmentVariable("Path", "User")
+    }
+
     $userEntries = @()
     if (-not [string]::IsNullOrWhiteSpace($userPathRaw)) {
         foreach ($entry in ($userPathRaw -split ';')) {
@@ -83,10 +95,15 @@ function Resolve-TargetScriptsDir {
     exit 1
 }
 
+$hasUserPathOverride = $PSBoundParameters.ContainsKey("UserPathOverride")
 $resolvedRepo = Resolve-RepoRoot -Override $RepoRoot
 $sourceExe = Join-Path $resolvedRepo ".venv\Scripts\mochy-discover.exe"
 $venvPython = Join-Path $resolvedRepo ".venv\Scripts\python.exe"
-$resolvedTarget = Resolve-TargetScriptsDir -ExplicitDir $TargetDir -VenvPython $venvPython
+$resolvedTarget = Resolve-TargetScriptsDir `
+    -ExplicitDir $TargetDir `
+    -VenvPython $venvPython `
+    -UseUserPathOverride $hasUserPathOverride `
+    -UserPathValue $UserPathOverride
 $destExe = Join-Path $resolvedTarget "mochy-discover.exe"
 
 if ($Uninstall) {

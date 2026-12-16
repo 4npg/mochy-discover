@@ -7,18 +7,18 @@ Spotify-style local music discovery engine, CLI, and lightweight ASCII/Unicode T
 
 ## Global CLI Install (`mochy-discover` from any directory)
 
-Install the isolated `.venv` launcher into your Python `Scripts` directory (already on Windows User `PATH`) without adding packages to global Python:
+Install the isolated `.venv` launcher into your Python `Scripts` directory (already on Windows User `PATH`) without adding packages to global Python (uses `-ExecutionPolicy Bypass` so Windows default PowerShell policy does not block the script):
 
 ```powershell
 cd C:\Users\Admin\mochy-discover
-.\scripts\install-global.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-global.ps1
 ```
 
 To remove the global launcher later:
 
 ```powershell
 cd C:\Users\Admin\mochy-discover
-.\scripts\install-global.ps1 -Uninstall
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-global.ps1 -Uninstall
 ```
 
 ## Everyday Commands
