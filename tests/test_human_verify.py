@@ -13,6 +13,8 @@ from mochy_discover.config import AppConfig
 from mochy_discover.db import StateStore
 from mochy_discover.engine.human_verify import (
     VerificationReport,
+    _safe_nonneg_int,
+    _split_itunes_artists,
     verify_ranked_tracks,
 )
 from mochy_discover.engine.taste import TasteProfile, normalize_artist_name
@@ -623,3 +625,155 @@ async def test_itunes_storefront_fallback_circuit_breaker_and_stop_early_quota(
     assert report_c.verified_unheard_count == 2
     assert deezer_c.search_tracks_calls == ["U1 Track 1", "U2 Track 2"]
     assert [t for _, t, _ in itunes_c.calls] == ["U1 Track 1", "U2 Track 2"]
+
+
+@pytest.mark.asyncio
+async def test_itunes_multi_artist_collaborations_and_genre_ampersand_preservation() -> None:
+    taste = _make_taste()
+
+    deezer = _StubDeezer(
+        tracks_by_query={
+            "tlinh nếu lúc đó": [
+                {
+                    "id": 1,
+                    "title": "Nếu Lúc Đó",
+                    "artist": {"id": 401, "name": "tlinh"},
+                    "contributors": [{"name": "tlinh"}, {"name": "Low G"}],
+                }
+            ],
+            "hieuthuhai ngủ một mình": [
+                {
+                    "id": 2,
+                    "title": "Ngủ Một Mình",
+                    "artist": {"id": 402, "name": "HIEUTHUHAI"},
+                    "contributors": [{"name": "HIEUTHUHAI"}, {"name": "HURRYKNG"}],
+                }
+            ],
+            "nguyên r&b đêm nay": [
+                {
+                    "id": 3,
+                    "title": "Đêm Nay",
+                    "artist": {"id": 403, "name": "Nguyên R&B"},
+                }
+            ],
+            "nguyên r đêm nay": [
+                {
+                    "id": 4,
+                    "title": "Đêm Nay",
+                    "artist": {"id": 404, "name": "Nguyên R"},
+                }
+            ],
+            "unknown collab track": [
+                {
+                    "id": 5,
+                    "title": "Collab Track",
+                    "artist": {"id": 405, "name": "Unknown"},
+                }
+            ],
+        },
+        details_by_id={
+            401: {"id": 401, "name": "tlinh", "nb_fan": 5000, "nb_album": 10},
+            402: {"id": 402, "name": "HIEUTHUHAI", "nb_fan": 8000, "nb_album": 12},
+            403: {"id": 403, "name": "Nguyên R&B", "nb_fan": 500, "nb_album": 5},
+            404: {"id": 404, "name": "Nguyên R", "nb_fan": 500, "nb_album": 5},
+            405: {"id": 405, "name": "Unknown", "nb_fan": 500, "nb_album": 5},
+        },
+    )
+
+    itunes = _StubITunes(
+        responses={
+            ("VN", "tlinh nếu lúc đó"): ITunesSearchResult(
+                status="hit",
+                results=[{"trackName": "Nếu Lúc Đó", "artistName": "tlinh & Low G"}],
+                country="VN",
+            ),
+            ("VN", "hieuthuhai ngủ một mình"): ITunesSearchResult(
+                status="hit",
+                results=[{"trackName": "Ngủ Một Mình", "artistName": "HIEUTHUHAI, HURRYKNG"}],
+                country="VN",
+            ),
+            ("VN", "nguyên r&b đêm nay"): ITunesSearchResult(
+                status="hit",
+                results=[{"trackName": "Đêm Nay", "artistName": "Nguyên R&B"}],
+                country="VN",
+            ),
+            ("VN", "nguyên r đêm nay"): ITunesSearchResult(
+                status="hit",
+                results=[{"trackName": "Đêm Nay", "artistName": "Nguyên R&B"}],
+                country="VN",
+            ),
+            ("US", "unknown collab track"): ITunesSearchResult(
+                status="hit",
+                results=[{"trackName": "Collab Track", "artistName": "Olivia Rodrigo & Y"}],
+                country="US",
+            ),
+        }
+    )
+
+    ranked = [
+        _make_ranked("collab-tlinh", "Nếu Lúc Đó", ["tlinh", "Low G"], score=0.95),
+        _make_ranked("collab-hieu", "Ngủ Một Mình", ["HIEUTHUHAI", "HURRYKNG"], score=0.94),
+        _make_ranked("rnb-exact", "Đêm Nay", ["Nguyên R&B"], score=0.93),
+        _make_ranked("rnb-partial-reject", "Đêm Nay", ["Nguyên R"], score=0.92),
+        _make_ranked("false-collab-vballad", "Collab Track", ["V-Ballad", "X"], score=0.91),
+        _make_ranked("false-collab-other", "Collab Track", ["Unknown", "X"], score=0.90),
+    ]
+
+    report = await verify_ranked_tracks(
+        ranked,
+        taste,
+        AppConfig(human_filter_mode="strict"),
+        deezer,  # type: ignore[arg-type]
+        itunes,  # type: ignore[arg-type]
+        target_unheard_count=10,
+    )
+
+    assert [t.song.id for t in report.verified] == [
+        "collab-tlinh",
+        "collab-hieu",
+        "rnb-exact",
+    ]
+    assert report.dropped_counts["ai_keyword"] == 1
+    assert report.dropped_counts["itunes_unverified"] == 2
+    assert _split_itunes_artists("Nguyên R&B") == ["Nguyên R&B"]
+    assert _split_itunes_artists("A feat. B & C") == ["A", "B", "C"]
+    assert _split_itunes_artists("A x B") == ["A", "B"]
+
+
+@pytest.mark.asyncio
+async def test_safe_nonneg_int_coerces_malformed_deezer_stats() -> None:
+    assert _safe_nonneg_int(None) == 0
+    assert _safe_nonneg_int(True) == 0
+    assert _safe_nonneg_int(False) == 0
+    assert _safe_nonneg_int(-12) == 0
+    assert _safe_nonneg_int("n/a") == 0
+    assert _safe_nonneg_int("250") == 250
+    assert _safe_nonneg_int(float("inf")) == 0
+
+    deezer = _StubDeezer(
+        tracks_by_query={
+            "malformed artist test song": [
+                {"id": 1, "title": "Test Song", "artist": {"id": 901, "name": "Malformed Artist"}}
+            ]
+        },
+        details_by_id={
+            901: {
+                "id": 901,
+                "name": "Malformed Artist",
+                "nb_fan": "not-a-number",
+                "nb_album": True,
+            }
+        },
+    )
+    itunes = _StubITunes()
+    report = await verify_ranked_tracks(
+        [_make_ranked("malformed", "Test Song", ["Malformed Artist"])],
+        _make_taste(),
+        AppConfig(human_filter_mode="strict"),
+        deezer,  # type: ignore[arg-type]
+        itunes,  # type: ignore[arg-type]
+        target_unheard_count=10,
+    )
+    assert report.verified == []
+    assert report.dropped_counts["deezer_unverified"] == 1
+

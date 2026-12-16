@@ -87,6 +87,10 @@ def _compile_ai_keyword_pattern(keyword: str) -> re.Pattern[str]:
 _BUILTIN_AI_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     _compile_ai_keyword_pattern(kw) for kw in BUILTIN_AI_KEYWORDS
 )
+_ITUNES_ARTIST_SPLIT_RE = re.compile(
+    r",\s*|\s+(?:&|feat\.?|ft\.?|featuring|with|x)\s+",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -120,9 +124,25 @@ def _has_ai_signal(track: RankedTrack) -> bool:
     return False
 
 
+def _safe_nonneg_int(value: Any) -> int:
+    """Coerce Deezer numeric stat fields safely, treating None/bool/invalid values as 0."""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _split_itunes_artists(raw_artist: str) -> list[str]:
+    """Split an iTunes artistName collaboration string without breaking 'R&B'."""
+    parts = [part.strip() for part in _ITUNES_ARTIST_SPLIT_RE.split(raw_artist) if part.strip()]
+    return parts or [raw_artist]
+
+
 def _is_spam_farm_profile(profile: dict[str, Any]) -> bool:
-    nb_fan = max(0, int(profile.get("nb_fan") or 0))
-    nb_album = max(0, int(profile.get("nb_album") or 0))
+    nb_fan = _safe_nonneg_int(profile.get("nb_fan"))
+    nb_album = _safe_nonneg_int(profile.get("nb_album"))
     if nb_fan == 0 and nb_album >= 5:
         return True
     return nb_album >= 40 and nb_album > max(20, nb_fan * 2)
@@ -144,10 +164,15 @@ def _deezer_item_artists(item: dict[str, Any]) -> list[str]:
 
 
 def _itunes_matches_track(
-    result: ITunesSearchResult, lead_artist: str, clean_title: str
+    result: ITunesSearchResult, artist_names: list[str], clean_title: str
 ) -> bool:
     if result.status != "hit":
         return False
+    clean_artists = [name.strip() for name in artist_names if name and name.strip()]
+    if not clean_artists:
+        return False
+    lead_artist = clean_artists[0]
+    joined_artists = " ".join(clean_artists)
     for item in result.results:
         if not isinstance(item, dict):
             continue
@@ -156,8 +181,14 @@ def _itunes_matches_track(
         if not raw_title or not raw_artist:
             continue
         title_sim = blended_similarity(clean_title, strip_benign_editions(raw_title))
-        artist_sim = track_artist_similarity(lead_artist, [raw_artist])
-        if title_sim >= TITLE_MATCH_THRESHOLD and artist_sim >= ARTIST_MATCH_THRESHOLD:
+        if title_sim < TITLE_MATCH_THRESHOLD:
+            continue
+        parsed_itunes_artists = _split_itunes_artists(raw_artist)
+        artist_sim = max(
+            track_artist_similarity(lead_artist, parsed_itunes_artists),
+            track_artist_similarity(joined_artists, [raw_artist]),
+        )
+        if artist_sim >= ARTIST_MATCH_THRESHOLD:
             return True
     return False
 
@@ -292,15 +323,16 @@ async def verify_ranked_tracks(
     itunes_circuit_broken = False
 
     async def _verify_itunes(
-        lead_artist: str, song_title: str, clean_title: str
+        artist_names_for_track: list[str], song_title: str, clean_title: str
     ) -> tuple[bool, str]:
         nonlocal consecutive_itunes_errors, itunes_circuit_broken
 
-        term = f"{lead_artist} {clean_title}".strip()
+        lead = artist_names_for_track[0]
+        term = f"{lead} {clean_title}".strip()
         if not term:
             return False, "itunes_unverified"
 
-        lang = detect_script_language([song_title], lead_artist)
+        lang = detect_script_language([song_title], lead)
         primary_country, secondary_country = ("VN", "US") if lang == "vi" else ("US", "VN")
 
         async def _query(country: str) -> ITunesSearchResult:
@@ -324,7 +356,7 @@ async def verify_ranked_tracks(
         for country in (primary_country, secondary_country):
             res = await _query(country)
             if res.status == "hit":
-                if _itunes_matches_track(res, lead_artist, clean_title):
+                if _itunes_matches_track(res, artist_names_for_track, clean_title):
                     return True, ""
                 return False, "itunes_unverified"
             if res.status == "error":
@@ -398,7 +430,7 @@ async def verify_ranked_tracks(
                 _record_drop(dropped_counts, "deezer_spam_farm")
                 continue
 
-            nb_fan = max(0, int(profile.get("nb_fan") or 0))
+            nb_fan = _safe_nonneg_int(profile.get("nb_fan"))
             if has_genre_suffix:
                 suffix_floor = max(int(cfg.min_artist_fans), GENRE_SUFFIX_FAN_FLOOR)
                 if nb_fan < suffix_floor:
@@ -421,7 +453,9 @@ async def verify_ranked_tracks(
             continue
 
         # Tier 3: Apple iTunes cross-verification.
-        ok, drop_reason = await _verify_itunes(lead_artist, song.title, clean_title)
+        ok, drop_reason = await _verify_itunes(
+            artist_names or [lead_artist], song.title, clean_title
+        )
         if ok:
             verified.append(track)
             verified_unheard_count += 1

@@ -1460,7 +1460,8 @@ async def test_refresh_aborts_safely_when_itunes_circuit_breaker_cuts_daily_belo
     res = await run_refresh(data_dir)
     assert res.applied is False
     assert res.staged is False
-    assert "circuit breaker" in res.message.lower() or "abort" in res.message.lower()
+    assert "circuit breaker" in res.message.lower()
+    assert len(res.playlists[0].tracks) == 6
     assert lib_path.read_bytes() == original_lib_bytes
 
     with StateStore(data_dir / "state.db") as store:
