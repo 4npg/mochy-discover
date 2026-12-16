@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from mochy_discover.config import (
-    DEFAULT_EXCLUDE_KEYWORDS,
     DEFAULT_LAYER_WEIGHTS,
     MANAGED_PLAYLIST_IDS,
     AppConfig,
@@ -250,9 +249,7 @@ def rank_candidates(
 ) -> list[RankedTrack]:
     """Filter, deduplicate by videoId and canonical track key, score, and sort candidates."""
     recent_ids = store.recent_recommended_ids(cfg.novelty_window_days, now_ms)
-    blocked = set(taste.hard_ban_artists) | {
-        normalize_artist_name(a) for a in cfg.blocked_artists if normalize_artist_name(a)
-    }
+    blocked = _combined_blocked(taste, cfg)
 
     groups: list[_CandidateGroup] = []
     by_vid: dict[str, _CandidateGroup] = {}
@@ -415,6 +412,13 @@ def rank_candidates(
 
     ranked.sort(key=lambda t: (-t.score, t.song.id))
     return ranked
+
+
+def _combined_blocked(taste: TasteProfile, cfg: AppConfig) -> set[str]:
+    """Combine inferred hard-banned artists and user-configured blocked_artists."""
+    return set(taste.hard_ban_artists) | {
+        normalize_artist_name(a) for a in cfg.blocked_artists if normalize_artist_name(a)
+    }
 
 
 def _heard_and_skipped_keys(
@@ -902,9 +906,7 @@ def assemble_daily_playlists(
     rng: random.Random,
 ) -> list[ManagedPlaylist]:
     """Assemble Discover Daily and Daily Mix 1..K with strict novelty, artist caps, and BPM flow."""
-    blocked = set(taste.hard_ban_artists) | {
-        normalize_artist_name(a) for a in cfg.blocked_artists if normalize_artist_name(a)
-    }
+    blocked = _combined_blocked(taste, cfg)
     heard_keys, skipped_keys = _heard_and_skipped_keys(taste, library)
 
     unheard_ranked, ranked_familiar = _partition_ranked_tracks(
@@ -1012,6 +1014,7 @@ def assemble_smart_radio(
     seed: SongItem,
     taste: TasteProfile,
     library: LibraryData,
+    cfg: AppConfig,
     existing_queue_ids: set[str],
     count: int = 15,
 ) -> list[RankedTrack]:
@@ -1020,7 +1023,7 @@ def assemble_smart_radio(
     if target_count == 0:
         return []
 
-    blocked = set(taste.hard_ban_artists)
+    blocked = _combined_blocked(taste, cfg)
     heard_keys, skipped_keys = _heard_and_skipped_keys(taste, library)
     seed_key = _song_track_key(seed)
     excluded_ids = {seed.id, *existing_queue_ids, *taste.hard_skip_song_ids}
@@ -1081,7 +1084,7 @@ def assemble_smart_radio(
         ck = _song_track_key(song)
         if ck in excluded_keys:
             continue
-        if is_junk_track(song.title, song.music_video_type, DEFAULT_EXCLUDE_KEYWORDS):
+        if is_junk_track(song.title, song.music_video_type, cfg.exclude_keywords):
             continue
 
         in_cluster = sid in matched_top_ids or bool(norms & matched_artists) or bool(norms & seed_artists)

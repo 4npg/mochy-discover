@@ -725,7 +725,9 @@ def test_assemble_smart_radio_ratio_and_exclusions() -> None:
         )
 
     existing_queue_ids = {"queue_new_1", "fam_q_00001"}
-    radio = assemble_smart_radio(ranked, seed, taste, library, existing_queue_ids, count=15)
+    radio = assemble_smart_radio(
+        ranked, seed, taste, library, AppConfig(), existing_queue_ids, count=15
+    )
 
     assert len(radio) == 15
     radio_ids = {t.song.id for t in radio}
@@ -1904,3 +1906,30 @@ def test_assemble_daily_playlists_respects_custom_layer_weights() -> None:
     daily_zero = assemble_daily_playlists(ranked, taste, lib, cfg_zero, now_ms, random.Random(1))[0]
     assert sum(1 for t in daily_zero.tracks if t.layer == "bridge") == 8
     assert sum(1 for t in daily_zero.tracks if t.layer == "fresh") == 3
+
+
+def test_assemble_smart_radio_respects_cfg_blocked_artists_and_exclude_keywords() -> None:
+    seed = _make_song("seed_vid_01", "Seed Song", "Wren Evans", artist_id="UCwren")
+    songs = {
+        "seed_vid_01": _make_lib_song("seed_vid_01", "Seed Song", "Wren Evans"),
+        "fam_blocked": _make_lib_song("fam_blocked", "Hit Song", "Custom Blocked Artist"),
+        "fam_custom_kw": _make_lib_song("fam_custom_kw", "Acoustic (Fanmade Demo)", "GREY D"),
+        "fam_ok_0001": _make_lib_song("fam_ok_0001", "Clean Familiar", "VSTRA"),
+    }
+    taste = TasteProfile(
+        song_scores={"fam_blocked": 5.0, "fam_custom_kw": 4.9, "fam_ok_0001": 1.0},
+        artist_scores={"wren evans": 5.0, "grey d": 3.0, "vstra": 2.0},
+        artist_penalties={},
+        heard_song_ids=set(songs.keys()),
+        hard_skip_song_ids=set(),
+        hard_ban_artists=set(),
+        clusters=[],
+        top_artist_names={"wren evans", "grey d", "vstra"},
+    )
+    library = LibraryData(raw={}, songs=songs, events=[], skips=[], playlists=[])
+    cfg = AppConfig(blocked_artists=["Custom Blocked Artist"], exclude_keywords=["fanmade"])
+    radio = assemble_smart_radio([], seed, taste, library, cfg, set(), count=5)
+    radio_ids = {t.song.id for t in radio}
+    assert "fam_blocked" not in radio_ids
+    assert "fam_custom_kw" not in radio_ids
+    assert "fam_ok_0001" in radio_ids

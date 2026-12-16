@@ -593,6 +593,7 @@ async def run_smart_radio(
                     seed_song,
                     taste,
                     library,
+                    cfg,
                     existing_queue_ids,
                     count=count,
                 )

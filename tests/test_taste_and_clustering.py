@@ -646,3 +646,35 @@ async def test_caps_top_artists_at_15_and_clustering_at_40_and_handles_deezer_do
     assert deezer_search_calls == 120
     assert len(profile.clusters) == 2
     assert {c.primary_genre for c in profile.clusters} == {"v-pop", "c-pop"}
+
+
+def test_vpop_cluster_requires_15pct_weight_for_indie_or_rnb_label() -> None:
+    from mochy_discover.engine.taste import _ArtistMeta, _RawCluster, _map_cluster_fields
+
+    cfg = AppConfig()
+    # 10% alternative weight -> stays "V-Pop"
+    metas_10 = {
+        "pop star": _ArtistMeta("pop star", "Pop Star", 90.0, "vi", "pop", None),
+        "indie kid": _ArtistMeta("indie kid", "Indie Kid", 10.0, "vi", "alternative", None),
+    }
+    raw_10 = _RawCluster(artists=["pop star", "indie kid"], raw_weight=100.0)
+    cl_10 = _map_cluster_fields(1, raw_10, 100.0, metas_10, {}, cfg)
+    assert cl_10.name == "V-Pop"
+
+    # 20% alternative weight (>= 15%) -> "V-Pop & Indie"
+    metas_20 = {
+        "pop star": _ArtistMeta("pop star", "Pop Star", 80.0, "vi", "pop", None),
+        "indie kid": _ArtistMeta("indie kid", "Indie Kid", 20.0, "vi", "alternative", None),
+    }
+    raw_20 = _RawCluster(artists=["pop star", "indie kid"], raw_weight=100.0)
+    cl_20 = _map_cluster_fields(1, raw_20, 100.0, metas_20, {}, cfg)
+    assert cl_20.name == "V-Pop & Indie"
+
+    # 20% r&b weight (>= 15%) without >= 15% alternative -> "V-Pop & R&B"
+    metas_rnb = {
+        "pop star": _ArtistMeta("pop star", "Pop Star", 80.0, "vi", "pop", None),
+        "rnb kid": _ArtistMeta("rnb kid", "RnB Kid", 20.0, "vi", "r&b", None),
+    }
+    raw_rnb = _RawCluster(artists=["pop star", "rnb kid"], raw_weight=100.0)
+    cl_rnb = _map_cluster_fields(1, raw_rnb, 100.0, metas_rnb, {}, cfg)
+    assert cl_rnb.name == "V-Pop & R&B"

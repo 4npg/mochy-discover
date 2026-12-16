@@ -881,9 +881,19 @@ def _map_cluster_fields(
     if primary_genre == "rap viet":
         name = "Rap Việt"
     elif primary_genre == "v-pop":
-        if "alternative" in genre_weights:
+        alt_share = (
+            genre_weights.get("alternative", 0.0) / raw.raw_weight
+            if raw.raw_weight > 0.0
+            else 0.0
+        )
+        rnb_share = (
+            genre_weights.get("r&b", 0.0) / raw.raw_weight
+            if raw.raw_weight > 0.0
+            else 0.0
+        )
+        if alt_share >= 0.15:
             name = "V-Pop & Indie"
-        elif "r&b" in genre_weights:
+        elif rnb_share >= 0.15:
             name = "V-Pop & R&B"
         else:
             name = "V-Pop"
