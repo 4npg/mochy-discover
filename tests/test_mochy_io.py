@@ -8,12 +8,14 @@ import os
 import subprocess
 import sys
 from ctypes import wintypes
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from mochy_discover.db import StateStore
 from mochy_discover.mochy_io import (
+    ARCHIVE_DAILY_PREFIX,
     MochyStatus,
     graceful_restart_apply,
     load_library,
@@ -258,13 +260,16 @@ def test_write_preserves_unknown_keys_and_user_playlists_and_runs_gc(tmp_path: P
         generated_at_ms=now,
     )
 
-    stats = write_managed_playlists(lib_path, backup_dir, store, [daily_pl, mix1_pl])
+    stats = write_managed_playlists(
+        lib_path, backup_dir, store, [daily_pl, mix1_pl], daily_archive_keep=0
+    )
 
     assert stats == {
         "written_playlists": 2,
         "added_songs": 1,
         "pruned_songs": 1,
         "removed_playlists": 1,
+        "archived_playlists": 0,
     }
 
     raw_after = json.loads(lib_path.read_text(encoding="utf-8"))
@@ -724,4 +729,299 @@ def test_graceful_restart_when_already_stopped_writes_without_relaunch(
 
     assert ok is True
     assert "newvid44444" in json.loads(lib_path.read_text(encoding="utf-8"))["songs"]
+    store.close()
+
+
+def test_write_managed_playlists_archives_old_daily_unpinned_and_skips_identical_reapply(
+    tmp_path: Path,
+) -> None:
+    lib_path = tmp_path / "Library.json"
+    backup_dir = tmp_path / "backups"
+    store = StateStore(tmp_path / "state.db")
+
+    ts_morning = int(datetime(2026, 12, 16, 8, 30, 0).timestamp() * 1000)
+    ts_noon = int(datetime(2026, 12, 16, 12, 45, 0).timestamp() * 1000)
+    ts_afternoon = int(datetime(2026, 12, 16, 16, 0, 0).timestamp() * 1000)
+
+    store.record_injected_songs(
+        ["olddaily001", "olddaily002", "oldmix00001"],
+        now_ms=ts_morning,
+    )
+
+    initial_raw = {
+        "songs": {
+            "olddaily001": _make_song_dict("olddaily001", "Old Daily 1"),
+            "olddaily002": _make_song_dict("olddaily002", "Old Daily 2"),
+            "oldmix00001": _make_song_dict("oldmix00001", "Old Mix 1"),
+        },
+        "events": [],
+        "skips": [],
+        "playlists": [
+            {
+                "id": "user-pl-1",
+                "name": "User Favorites",
+                "createdAt": ts_morning - 100_000,
+                "songIds": [],
+                "isPinned": False,
+                "cover": "bl",
+                "description": "User kept",
+            },
+            {
+                "id": "mochy-discover-daily",
+                "name": "Discover Daily",
+                "createdAt": ts_morning,
+                "songIds": ["olddaily001", "olddaily002"],
+                "isPinned": True,
+                "cover": "bl",
+                "description": "Morning batch",
+            },
+            {
+                "id": "mochy-discover-mix-1",
+                "name": "Daily Mix 1",
+                "createdAt": ts_morning,
+                "songIds": ["oldmix00001"],
+                "isPinned": True,
+                "cover": "gt",
+                "description": "Morning mix",
+            },
+        ],
+    }
+    lib_path.write_text(json.dumps(initial_raw, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    daily_noon = ManagedPlaylist(
+        id="mochy-discover-daily",
+        name="Discover Daily",
+        description="Noon batch",
+        cover="bl",
+        tracks=[_make_ranked("newdaily001", title="New Daily 1")],
+        generated_at_ms=ts_noon,
+    )
+    mix1_noon = ManagedPlaylist(
+        id="mochy-discover-mix-1",
+        name="Daily Mix 1",
+        description="Noon mix",
+        cover="gt",
+        tracks=[_make_ranked("newmix00001", title="New Mix 1")],
+        generated_at_ms=ts_noon,
+    )
+
+    stats1 = write_managed_playlists(lib_path, backup_dir, store, [daily_noon, mix1_noon])
+    assert stats1 == {
+        "written_playlists": 2,
+        "added_songs": 2,
+        "pruned_songs": 1,
+        "removed_playlists": 0,
+        "archived_playlists": 1,
+    }
+
+    raw1 = json.loads(lib_path.read_text(encoding="utf-8"))
+    archives1 = [p for p in raw1["playlists"] if p["id"].startswith(ARCHIVE_DAILY_PREFIX)]
+    assert len(archives1) == 1
+    assert not any("mix" in p["id"] and "archive" in p["id"] for p in raw1["playlists"])
+    arch1 = archives1[0]
+    assert arch1["isPinned"] is False
+    assert arch1["songIds"] == ["olddaily001", "olddaily002"]
+    assert arch1["name"] == "Discover Daily (16/12)"
+    assert arch1["createdAt"] == ts_morning
+    assert arch1["cover"] == "bl"
+    assert arch1["description"] == "Morning batch"
+    assert "olddaily001" in raw1["songs"]
+    assert "olddaily002" in raw1["songs"]
+    assert "oldmix00001" not in raw1["songs"]
+    assert [p["id"] for p in raw1["playlists"] if not p["id"].startswith(ARCHIVE_DAILY_PREFIX)] == [
+        "user-pl-1",
+        "mochy-discover-daily",
+        "mochy-discover-mix-1",
+    ]
+
+    # Re-applying identical Discover Daily songIds does NOT create a duplicate archive
+    stats_same = write_managed_playlists(lib_path, backup_dir, store, [daily_noon, mix1_noon])
+    assert stats_same["archived_playlists"] == 0
+    raw_same = json.loads(lib_path.read_text(encoding="utf-8"))
+    archives_same = [p for p in raw_same["playlists"] if p["id"].startswith(ARCHIVE_DAILY_PREFIX)]
+    assert len(archives_same) == 1
+
+    # Second refresh on the same calendar day disambiguates ID and display name (includes HH:MM)
+    daily_afternoon = ManagedPlaylist(
+        id="mochy-discover-daily",
+        name="Discover Daily",
+        description="Afternoon batch",
+        cover="bl",
+        tracks=[_make_ranked("newdaily002", title="New Daily 2")],
+        generated_at_ms=ts_afternoon,
+    )
+    stats2 = write_managed_playlists(lib_path, backup_dir, store, [daily_afternoon, mix1_noon])
+    assert stats2["archived_playlists"] == 1
+    raw2 = json.loads(lib_path.read_text(encoding="utf-8"))
+    archives2 = [p for p in raw2["playlists"] if p["id"].startswith(ARCHIVE_DAILY_PREFIX)]
+    assert len(archives2) == 2
+    assert len({p["id"] for p in archives2}) == 2
+    assert {p["name"] for p in archives2} == {
+        "Discover Daily (16/12)",
+        "Discover Daily (16/12 12:45)",
+    }
+
+    # Third refresh with exact same createdAt timestamp on mochy-discover-daily disambiguates ID (-001) & #2
+    raw2_copy = dict(raw2)
+    for p in raw2_copy["playlists"]:
+        if p["id"] == "mochy-discover-daily":
+            p["createdAt"] = ts_noon
+    lib_path.write_text(json.dumps(raw2_copy, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    daily_evening = ManagedPlaylist(
+        id="mochy-discover-daily",
+        name="Discover Daily",
+        description="Evening batch",
+        cover="bl",
+        tracks=[_make_ranked("newdaily003", title="New Daily 3")],
+        generated_at_ms=ts_afternoon + 3_600_000,
+    )
+    stats3 = write_managed_playlists(lib_path, backup_dir, store, [daily_evening, mix1_noon])
+    assert stats3["archived_playlists"] == 1
+    raw3 = json.loads(lib_path.read_text(encoding="utf-8"))
+    archives3 = [p for p in raw3["playlists"] if p["id"].startswith(ARCHIVE_DAILY_PREFIX)]
+    assert len(archives3) == 3
+    assert len({p["id"] for p in archives3}) == 3
+    assert any(p["id"].endswith("-001") for p in archives3)
+    assert {p["name"] for p in archives3} == {
+        "Discover Daily (16/12)",
+        "Discover Daily (16/12 12:45)",
+        "Discover Daily (16/12 12:45) #2",
+    }
+    store.close()
+
+
+def test_write_managed_playlists_rotates_daily_archives_and_gc_prunes_evicted_songs(
+    tmp_path: Path,
+) -> None:
+    lib_path = tmp_path / "Library.json"
+    backup_dir = tmp_path / "backups"
+    store = StateStore(tmp_path / "state.db")
+
+    base_ts = int(datetime(2026, 12, 10, 9, 0, 0).timestamp() * 1000)
+    day_ms = 86_400_000
+
+    lib_path.write_text(
+        json.dumps({"songs": {}, "events": [], "skips": [], "playlists": []}),
+        encoding="utf-8",
+    )
+
+    # Initial Discover Daily (day 0) with one unplayed, one liked, and one played track
+    day0 = ManagedPlaylist(
+        id="mochy-discover-daily",
+        name="Discover Daily",
+        description="Day 0",
+        cover="bl",
+        tracks=[
+            _make_ranked("day0unplay0"),
+            _make_ranked("day0liked00"),
+            _make_ranked("day0played0"),
+        ],
+        generated_at_ms=base_ts,
+    )
+    write_managed_playlists(lib_path, backup_dir, store, [day0], daily_archive_keep=2)
+
+    # Simulate user liking day0liked00 and playing day0played0 inside Library.json
+    raw_mid = json.loads(lib_path.read_text(encoding="utf-8"))
+    raw_mid["songs"]["day0liked00"]["likedAt"] = base_ts + 1000
+    raw_mid["songs"]["day0played0"]["playCount"] = 1
+    raw_mid["songs"]["day0played0"]["lastPlayedAt"] = base_ts + 2000
+    raw_mid["songs"]["day0played0"]["listenedMs"] = 90_000
+    lib_path.write_text(json.dumps(raw_mid, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Apply 4 distinct Discover Daily rotations (archiving day 0, day 1, day 2, day 3)
+    for idx in range(1, 5):
+        pl = ManagedPlaylist(
+            id="mochy-discover-daily",
+            name="Discover Daily",
+            description=f"Day {idx}",
+            cover="bl",
+            tracks=[_make_ranked(f"day{idx}unplay0")],
+            generated_at_ms=base_ts + idx * day_ms,
+        )
+        write_managed_playlists(lib_path, backup_dir, store, [pl], daily_archive_keep=2)
+
+    raw_final = json.loads(lib_path.read_text(encoding="utf-8"))
+    archives = [p for p in raw_final["playlists"] if p["id"].startswith(ARCHIVE_DAILY_PREFIX)]
+    # Only the 2 newest archives (day 3 and day 2) are retained, ordered newest-first
+    assert len(archives) == 2
+    assert [a["songIds"] for a in archives] == [["day3unplay0"], ["day2unplay0"]]
+    assert archives[0]["createdAt"] > archives[1]["createdAt"]
+
+    # Active daily + retained archives' unplayed songs remain
+    assert "day4unplay0" in raw_final["songs"]
+    assert "day3unplay0" in raw_final["songs"]
+    assert "day2unplay0" in raw_final["songs"]
+
+    # Unplayed songs belonging only to evicted archives (day 0, day 1) are GC-pruned
+    assert "day0unplay0" not in raw_final["songs"]
+    assert "day1unplay0" not in raw_final["songs"]
+    assert "day0unplay0" not in store.all_injected_song_ids()
+    assert "day1unplay0" not in store.all_injected_song_ids()
+
+    # Liked and played songs from evicted day 0 archive are still preserved
+    assert "day0liked00" in raw_final["songs"]
+    assert "day0played0" in raw_final["songs"]
+    store.close()
+
+
+def test_graceful_restart_apply_forwards_daily_archive_keep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mochy_dir = tmp_path / "Mochy"
+    mochy_dir.mkdir()
+    lib_path = mochy_dir / "Library.json"
+    store = StateStore(tmp_path / "state.db")
+    backup_dir = tmp_path / "backups"
+
+    store.record_injected_songs(["olddaily999"], now_ms=1_797_000_000_000)
+    lib_path.write_text(
+        json.dumps(
+            {
+                "songs": {"olddaily999": _make_song_dict("olddaily999")},
+                "events": [],
+                "skips": [],
+                "playlists": [
+                    {
+                        "id": "mochy-discover-daily",
+                        "name": "Discover Daily",
+                        "createdAt": 1_797_000_000_000,
+                        "songIds": ["olddaily999"],
+                        "isPinned": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        "mochy_discover.mochy_io.probe_mochy_status",
+        lambda _dir, saved_exe=None: MochyStatus(
+            running=False, pid=None, exe_path=saved_exe, lock_held=False
+        ),
+    )
+
+    daily = ManagedPlaylist(
+        id="mochy-discover-daily",
+        name="Discover Daily",
+        description="Fresh",
+        cover="bl",
+        tracks=[_make_ranked("newdaily999")],
+        generated_at_ms=1_797_300_000_000,
+    )
+    ok, _ = graceful_restart_apply(
+        mochy_dir,
+        lib_path,
+        backup_dir,
+        store,
+        [daily],
+        saved_exe=None,
+        daily_archive_keep=0,
+    )
+
+    assert ok is True
+    raw_after = json.loads(lib_path.read_text(encoding="utf-8"))
+    assert not any(p["id"].startswith(ARCHIVE_DAILY_PREFIX) for p in raw_after["playlists"])
+    assert "olddaily999" not in raw_after["songs"]
     store.close()

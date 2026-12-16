@@ -49,6 +49,7 @@ _IME_WINDOW_TITLES = frozenset({"MSCTFIME UI", "Default IME"})
 _IME_WINDOW_CLASSES = frozenset({"IME", "MSCTFIME UI"})
 
 _BACKUP_NAME_RE = re.compile(r"^Library-(\d{8})-(\d{6})(?:-(\d+))?\.json$")
+ARCHIVE_DAILY_PREFIX = "mochy-discover-archive-daily-"
 
 
 @dataclass(slots=True)
@@ -498,12 +499,116 @@ def _replace_managed_playlists(
     return updated, removed_count
 
 
+def _archive_previous_daily_if_changed(
+    existing_playlists: list[Any],
+    incoming_playlists: list[ManagedPlaylist],
+    now_ms: int,
+    daily_archive_keep: int,
+) -> tuple[dict[str, Any] | None, int]:
+    """Snapshot the outgoing Discover Daily playlist as an unpinned archive if tracks changed."""
+    if daily_archive_keep <= 0:
+        return None, 0
+
+    daily_id = MANAGED_PLAYLIST_IDS[0]
+    incoming_daily = next((pl for pl in incoming_playlists if pl.id == daily_id), None)
+    if incoming_daily is None:
+        return None, 0
+
+    old_entry = next(
+        (
+            entry
+            for entry in existing_playlists
+            if isinstance(entry, dict) and str(entry.get("id") or "") == daily_id
+        ),
+        None,
+    )
+    if old_entry is None:
+        return None, 0
+
+    old_song_ids = old_entry.get("songIds")
+    if not isinstance(old_song_ids, list) or not old_song_ids:
+        return None, 0
+
+    old_ids_str = [str(s) for s in old_song_ids]
+    new_ids_str = [track.song.id for track in incoming_daily.tracks]
+    if old_ids_str == new_ids_str:
+        return None, 0
+
+    ts_ms = int(old_entry.get("createdAt") or 0) or now_ms
+    dt = datetime.fromtimestamp(ts_ms / 1000)
+
+    existing_ids = {
+        str(entry.get("id"))
+        for entry in existing_playlists
+        if isinstance(entry, dict) and entry.get("id") is not None
+    }
+    base_id = f"{ARCHIVE_DAILY_PREFIX}{dt.strftime('%Y%m%d-%H%M%S')}"
+    archive_id = base_id
+    if archive_id in existing_ids:
+        seq = 1
+        while f"{base_id}-{seq:03d}" in existing_ids:
+            seq += 1
+        archive_id = f"{base_id}-{seq:03d}"
+
+    existing_archive_names = {
+        str(entry.get("name") or "")
+        for entry in existing_playlists
+        if isinstance(entry, dict)
+        and str(entry.get("id") or "").startswith(ARCHIVE_DAILY_PREFIX)
+    }
+    base_name = f"Discover Daily ({dt.strftime('%d/%m')})"
+    if base_name not in existing_archive_names:
+        archive_name = base_name
+    else:
+        time_name = f"Discover Daily ({dt.strftime('%d/%m %H:%M')})"
+        if time_name not in existing_archive_names:
+            archive_name = time_name
+        else:
+            suffix = 2
+            while f"{time_name} #{suffix}" in existing_archive_names:
+                suffix += 1
+            archive_name = f"{time_name} #{suffix}"
+
+    archived = LocalPlaylist(
+        id=archive_id,
+        name=archive_name,
+        created_at=ts_ms,
+        song_ids=old_ids_str,
+        is_pinned=False,
+        cover=old_entry.get("cover") or "bl",
+        description=old_entry.get("description") or "Lưu trữ từ Discover Daily",
+    ).to_mochy_dict()
+    return archived, 1
+
+
+def _rotate_daily_archives(playlists: list[Any], daily_archive_keep: int) -> list[Any]:
+    """Keep active/user playlists first and retain only the newest daily_archive_keep archives."""
+    non_archives: list[Any] = []
+    archives: list[dict[str, Any]] = []
+    for entry in playlists:
+        if isinstance(entry, dict) and str(entry.get("id") or "").startswith(
+            ARCHIVE_DAILY_PREFIX
+        ):
+            archives.append(entry)
+        else:
+            non_archives.append(entry)
+
+    archives.sort(
+        key=lambda e: (int(e.get("createdAt") or 0), str(e.get("id") or "")),
+        reverse=True,
+    )
+    keep = max(0, int(daily_archive_keep))
+    return non_archives + archives[:keep]
+
+
 def write_managed_playlists(
     library_path: Path,
     backup_dir: Path,
     store: StateStore,
     playlists: list[ManagedPlaylist],
     max_backups: int = 10,
+    *,
+    daily_archive_keep: int = 14,
 ) -> dict[str, int]:
     """Safely update managed playlists in Library.json with backup rotation and reference-safe GC."""
     lib_path = Path(library_path)
@@ -515,9 +620,15 @@ def write_managed_playlists(
 
     now_ms = int(time.time() * 1000)
     existing_playlists = list(raw.get("playlists") or [])
-    raw["playlists"], removed_playlists = _replace_managed_playlists(
+    archived_entry, archived_playlists = _archive_previous_daily_if_changed(
+        existing_playlists, playlists, now_ms, daily_archive_keep
+    )
+    updated_playlists, removed_playlists = _replace_managed_playlists(
         existing_playlists, playlists, now_ms
     )
+    if archived_entry is not None:
+        updated_playlists.append(archived_entry)
+    raw["playlists"] = _rotate_daily_archives(updated_playlists, daily_archive_keep)
 
     raw_songs = raw.get("songs")
     if not isinstance(raw_songs, dict):
@@ -587,6 +698,7 @@ def write_managed_playlists(
         "added_songs": len(newly_injected),
         "pruned_songs": len(pruned_ids),
         "removed_playlists": removed_playlists,
+        "archived_playlists": archived_playlists,
     }
 
 
@@ -637,6 +749,8 @@ def graceful_restart_apply(
     saved_exe: Path | None,
     force: bool = False,
     wait_secs: float = 4.0,
+    *,
+    daily_archive_keep: int = 14,
 ) -> tuple[bool, str]:
     """Gracefully close Mochy (refusing force-kill on Close-to-Tray unless forced), write, and relaunch."""
     mochy_path = Path(mochy_dir)
@@ -676,7 +790,13 @@ def graceful_restart_apply(
                     "đã hủy ghi Library.json để bảo vệ dữ liệu.",
                 )
 
-    stats = write_managed_playlists(library_path, backup_dir, store, playlists)
+    stats = write_managed_playlists(
+        library_path,
+        backup_dir,
+        store,
+        playlists,
+        daily_archive_keep=daily_archive_keep,
+    )
     summary = (
         f"Đã cập nhật {stats['written_playlists']} playlist "
         f"(+{stats['added_songs']} bài mới, -{stats['pruned_songs']} bài dọn rác)"
