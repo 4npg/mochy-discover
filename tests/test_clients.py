@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
+from mochy_discover.clients import ITunesClient, ITunesSearchResult
 from mochy_discover.clients.deezer import DeezerClient
 from mochy_discover.clients.innertube import InnerTubeClient
 from mochy_discover.db import StateStore
@@ -1692,5 +1693,295 @@ async def test_innertube_does_not_cache_missing_container_200_responses(
             assert next_rel == "MPTRt_rec1"
             assert [s.id for s in await client.related_songs("MPTRt_rec1")] == ["RelRec0001"]
             assert store._conn.execute("SELECT COUNT(*) FROM api_cache").fetchone()[0] == 5
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# Deezer Track/Artist Additions & ITunesClient Tests (Task 2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_deezer_search_tracks_and_artist_details_use_14d_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_797_300_000_000
+    monkeypatch.setattr("mochy_discover.clients.deezer._now_ms", lambda: now)
+
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.path, dict(request.url.params)))
+        if request.url.path == "/search/track":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": 501,
+                            "title": "To Te",
+                            "artist": {"id": 77668902, "name": "Wren Evans"},
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/artist/77668902":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 77668902,
+                    "name": "Wren Evans",
+                    "nb_fan": 45000,
+                    "nb_album": 12,
+                },
+            )
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    store = StateStore(tmp_path / "state.db")
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = DeezerClient(store, http=http, rps=100.0)
+
+            assert await client.search_tracks("   ") == []
+            assert calls == []
+
+            tracks = await client.search_tracks("  Wren   Evans  To Te ", limit=5)
+            assert tracks == [
+                {"id": 501, "title": "To Te", "artist": {"id": 77668902, "name": "Wren Evans"}}
+            ]
+            assert calls == [("/search/track", {"q": "Wren Evans To Te", "limit": "5"})]
+
+            # Normalized cache hit must skip HTTP transport
+            tracks_cached = await client.search_tracks("wren evans to te", limit=5)
+            assert tracks_cached == tracks
+            assert len(calls) == 1
+
+            artist = await client.artist_details(77668902)
+            assert artist is not None
+            assert artist["nb_fan"] == 45000
+            assert artist["nb_album"] == 12
+            assert len(calls) == 2
+
+            artist_cached = await client.artist_details(77668902)
+            assert artist_cached == artist
+            assert len(calls) == 2
+
+            rows = {
+                r["cache_key"]: int(r["expires_at"]) - int(r["fetched_at"])
+                for r in store._conn.execute(
+                    "SELECT cache_key, fetched_at, expires_at FROM api_cache"
+                ).fetchall()
+            }
+            assert rows["deezer:search_track:wren evans to te:5"] == 14 * DAY_SECS * 1000
+            assert rows["deezer:artist:77668902"] == 14 * DAY_SECS * 1000
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_itunes_client_caches_hits_and_200_misses_but_never_caches_429_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_797_300_000_000
+    monkeypatch.setattr("mochy_discover.clients.itunes._now_ms", lambda: now)
+
+    sleep_calls: list[float] = []
+    fake_mono = 100.0
+    monkeypatch.setattr("mochy_discover.clients.itunes.time.monotonic", lambda: fake_mono)
+
+    async def fake_sleep(delay: float) -> None:
+        nonlocal fake_mono
+        sleep_calls.append(delay)
+        fake_mono += delay
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    mode_by_term: dict[str, list[Any]] = {}
+    http_calls: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.host == "itunes.apple.com"
+        assert request.url.path == "/search"
+        params = dict(request.url.params)
+        http_calls.append(params)
+        term = params["term"]
+        action = mode_by_term[term].pop(0)
+        if isinstance(action, Exception):
+            raise action
+        return action
+
+    store = StateStore(tmp_path / "state.db")
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = ITunesClient(store, http=http, rps=100.0, retry_base_delay=1.0)
+
+            # Empty term returns miss without transport
+            empty_res = await client.search_songs("   ", country="vn")
+            assert empty_res == ITunesSearchResult(status="miss", results=[], country="VN")
+            assert http_calls == []
+
+            # cache_only=True when cache absent returns error without transport
+            absent_cache_only = await client.search_songs("Wren Evans To Te", cache_only=True)
+            assert absent_cache_only == ITunesSearchResult(status="error", results=[], country="VN")
+            assert http_calls == []
+
+            # Clean HTTP 200 non-empty results -> status="hit", cached 14d
+            hit_payload = {"trackId": 1001, "artistName": "Wren Evans", "trackName": "To Te"}
+            mode_by_term["Wren Evans To Te"] = [
+                httpx.Response(200, json={"resultCount": 1, "results": [hit_payload]})
+            ]
+            hit_res = await client.search_songs("Wren Evans To Te", country="VN", limit=5)
+            assert hit_res == ITunesSearchResult(status="hit", results=[hit_payload], country="VN")
+            assert http_calls[-1] == {
+                "term": "Wren Evans To Te",
+                "media": "music",
+                "entity": "song",
+                "country": "VN",
+                "limit": "5",
+            }
+            calls_after_hit = len(http_calls)
+
+            # Normalized second call and cache_only=True skip transport
+            hit_cached = await client.search_songs("  wren  evans   to te ", country="vn", limit=5)
+            assert hit_cached == hit_res
+            hit_cache_only = await client.search_songs("Wren Evans To Te", cache_only=True)
+            assert hit_cache_only == hit_res
+            assert len(http_calls) == calls_after_hit
+
+            # Clean HTTP 200 results: [] -> status="miss", cached 3d
+            mode_by_term["Unknown Track"] = [
+                httpx.Response(200, json={"resultCount": 0, "results": []})
+            ]
+            miss_res = await client.search_songs("Unknown Track", country="US", limit=5)
+            assert miss_res == ITunesSearchResult(status="miss", results=[], country="US")
+            calls_after_miss = len(http_calls)
+
+            miss_cached = await client.search_songs("unknown track", country="us", limit=5)
+            assert miss_cached == miss_res
+            miss_cache_only = await client.search_songs("Unknown Track", country="US", cache_only=True)
+            assert miss_cache_only == miss_res
+            assert len(http_calls) == calls_after_miss
+
+            # Verify TTLs for hit (14d) and miss (3d)
+            rows = {
+                r["cache_key"]: int(r["expires_at"]) - int(r["fetched_at"])
+                for r in store._conn.execute(
+                    "SELECT cache_key, fetched_at, expires_at FROM api_cache"
+                ).fetchall()
+            }
+            assert rows["itunes:search:VN:wren evans to te:5"] == 14 * DAY_SECS * 1000
+            assert rows["itunes:search:US:unknown track:5"] == 3 * DAY_SECS * 1000
+
+            # HTTP 429 retries 2 times (3 total attempts) and never caches error
+            sleep_calls.clear()
+            before_429 = len(http_calls)
+            mode_by_term["Rate Limited Song"] = [
+                httpx.Response(429, text="Too Many Requests"),
+                httpx.Response(429, text="Too Many Requests"),
+                httpx.Response(429, text="Too Many Requests"),
+                httpx.Response(200, json={"resultCount": 1, "results": [{"trackId": 2001}]}),
+            ]
+            err_429 = await client.search_songs("Rate Limited Song")
+            assert err_429 == ITunesSearchResult(status="error", results=[], country="VN")
+            assert len(http_calls) - before_429 == 3
+            assert [d for d in sleep_calls if d >= 1.0] == [1.0, 2.0]
+            # Subsequent call with healthy transport succeeds -> error was NOT cached
+            ok_after_429 = await client.search_songs("Rate Limited Song")
+            assert ok_after_429 == ITunesSearchResult(
+                status="hit", results=[{"trackId": 2001}], country="VN"
+            )
+
+            # HTTP 403 returns error immediately without retry and never caches
+            sleep_calls.clear()
+            before_403 = len(http_calls)
+            mode_by_term["Forbidden Song"] = [
+                httpx.Response(403, text="Forbidden"),
+                httpx.Response(200, json={"resultCount": 1, "results": [{"trackId": 2002}]}),
+            ]
+            err_403 = await client.search_songs("Forbidden Song")
+            assert err_403 == ITunesSearchResult(status="error", results=[], country="VN")
+            assert len(http_calls) - before_403 == 1
+            assert [d for d in sleep_calls if d >= 1.0] == []
+            ok_after_403 = await client.search_songs("Forbidden Song")
+            assert ok_after_403 == ITunesSearchResult(
+                status="hit", results=[{"trackId": 2002}], country="VN"
+            )
+
+            # HTTP 5xx retries 2 times and never caches
+            before_5xx = len(http_calls)
+            mode_by_term["Server Error Song"] = [
+                httpx.Response(503, text="Unavailable"),
+                httpx.Response(502, text="Bad Gateway"),
+                httpx.Response(500, text="Internal Error"),
+                httpx.Response(200, json={"resultCount": 1, "results": [{"trackId": 2003}]}),
+            ]
+            err_5xx = await client.search_songs("Server Error Song")
+            assert err_5xx == ITunesSearchResult(status="error", results=[], country="VN")
+            assert len(http_calls) - before_5xx == 3
+            ok_after_5xx = await client.search_songs("Server Error Song")
+            assert ok_after_5xx == ITunesSearchResult(
+                status="hit", results=[{"trackId": 2003}], country="VN"
+            )
+
+            # httpx.RequestError retries 2 times and never caches
+            before_net = len(http_calls)
+            dummy_req = httpx.Request("GET", "https://itunes.apple.com/search")
+            mode_by_term["Network Error Song"] = [
+                httpx.ConnectError("boom 1", request=dummy_req),
+                httpx.ConnectError("boom 2", request=dummy_req),
+                httpx.ConnectError("boom 3", request=dummy_req),
+                httpx.Response(200, json={"resultCount": 1, "results": [{"trackId": 2004}]}),
+            ]
+            err_net = await client.search_songs("Network Error Song")
+            assert err_net == ITunesSearchResult(status="error", results=[], country="VN")
+            assert len(http_calls) - before_net == 3
+            ok_after_net = await client.search_songs("Network Error Song")
+            assert ok_after_net == ITunesSearchResult(
+                status="hit", results=[{"trackId": 2004}], country="VN"
+            )
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_itunes_client_enforces_safe_default_rps_and_rate_spacing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits: list[float] = []
+    fake_now = 100.0
+    monkeypatch.setattr("mochy_discover.clients.itunes.time.monotonic", lambda: fake_now)
+
+    async def fake_sleep(delay: float) -> None:
+        nonlocal fake_now
+        waits.append(delay)
+        fake_now += delay
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"resultCount": 0, "results": []})
+
+    store = StateStore(tmp_path / "state.db")
+    try:
+        async with ITunesClient(store) as owned_client:
+            assert owned_client._rps == 0.30
+            assert owned_client._rps * 60 <= 18.0
+            internal_http = owned_client._http
+            assert internal_http.is_closed is False
+        assert internal_http.is_closed is True
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = ITunesClient(store, http=http)
+            assert client._rps == 0.30
+
+            await client.search_songs("First Uncached Song")
+            await client.search_songs("Second Uncached Song")
+
+            assert len(waits) == 1
+            assert waits[0] >= (1.0 / 0.30) - 1e-9
+            assert waits[0] == pytest.approx(1.0 / 0.30)
+            assert http.is_closed is False
     finally:
         store.close()

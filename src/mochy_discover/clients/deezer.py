@@ -245,3 +245,25 @@ class DeezerClient:
             f"/track/{tid}",
             _TTL_30D,
         )
+
+    async def search_tracks(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        """Search Deezer for tracks matching a query string (14d TTL cache)."""
+        cleaned = " ".join(query.strip().split())
+        if not cleaned:
+            return []
+        lim = max(1, int(limit))
+        return await self._cached_list(
+            f"deezer:search_track:{cleaned.lower()}:{lim}",
+            "/search/track",
+            {"q": cleaned, "limit": lim},
+            _TTL_14D,
+        )
+
+    async def artist_details(self, artist_id: int) -> dict[str, Any] | None:
+        """Fetch artist metadata including nb_fan and nb_album (14d TTL cache)."""
+        aid = int(artist_id)
+        return await self._cached_dict(
+            f"deezer:artist:{aid}",
+            f"/artist/{aid}",
+            _TTL_14D,
+        )
