@@ -12,10 +12,13 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
-def _run_ps(script: Path, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _run_ps(
+    script: Path, *args: str, cwd: Path | None = None, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *args],
         cwd=str(cwd or _repo_root()),
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -104,7 +107,7 @@ def test_copied_launcher_runs_without_global_python_on_path_and_keeps_venv_sheba
 
     expected_py = str((_repo_root() / ".venv" / "Scripts" / "python.exe").resolve()).encode("utf-8").lower()
     raw = copied.read_bytes().lower()
-    assert b"#!" + expected_py in raw
+    assert (b"#!" + expected_py in raw) or (b'#!"' + expected_py + b'"' in raw)
 
     # Strip Python directories from PATH so only the embedded .venv interpreter can succeed
     stripped_path = os.pathsep.join(
@@ -136,8 +139,14 @@ def test_install_script_fails_when_target_dir_missing(tmp_path: Path):
 
 def test_install_script_autodetects_user_path_scripts_and_fails_when_absent(tmp_path: Path):
     script = _repo_root() / "scripts" / "install-global.ps1"
-    fallback_scripts = tmp_path / "CustomPython314" / "Scripts"
+    py_root = tmp_path / "CustomPython314"
+    fallback_scripts = py_root / "Scripts"
     fallback_scripts.mkdir(parents=True)
+    (py_root / "python.exe").write_text("", encoding="utf-8")
+
+    # Decoy *Python*\Scripts without a sibling python.exe must be ignored
+    decoy_scripts = tmp_path / "DecoyPython" / "Scripts"
+    decoy_scripts.mkdir(parents=True)
 
     # Fails cleanly when User PATH has no Python Scripts candidate
     empty_proc = _run_ps(script, "-UserPathOverride", "")
@@ -146,16 +155,24 @@ def test_install_script_autodetects_user_path_scripts_and_fails_when_absent(tmp_
 
     unrelated_dir = tmp_path / "other" / "bin"
     unrelated_dir.mkdir(parents=True)
-    miss_proc = _run_ps(script, "-UserPathOverride", str(unrelated_dir))
+    miss_proc = _run_ps(script, "-UserPathOverride", f"{unrelated_dir};{decoy_scripts}")
     assert miss_proc.returncode == 1
 
-    # Auto-detects matching *Python*\Scripts entry on User PATH override and uninstalls cleanly
-    install_proc = _run_ps(script, "-UserPathOverride", f"{unrelated_dir};{fallback_scripts}")
+    # Auto-detects matching *Python*\Scripts entry via %ENV_VAR% expansion when sibling python.exe exists
+    custom_env = {**os.environ, "MOCHY_TEST_CUSTOM": str(tmp_path)}
+    env_entry = r"%MOCHY_TEST_CUSTOM%\CustomPython314\Scripts"
+    install_proc = _run_ps(
+        script,
+        "-UserPathOverride",
+        f"{unrelated_dir};{decoy_scripts};{env_entry}",
+        env=custom_env,
+    )
     assert install_proc.returncode == 0, install_proc.stderr + install_proc.stdout
     installed = fallback_scripts / "mochy-discover.exe"
     assert installed.exists()
+    assert not (decoy_scripts / "mochy-discover.exe").exists()
 
-    uninstall_proc = _run_ps(script, "-Uninstall", "-UserPathOverride", str(fallback_scripts))
+    uninstall_proc = _run_ps(script, "-Uninstall", "-UserPathOverride", env_entry, env=custom_env)
     assert uninstall_proc.returncode == 0, uninstall_proc.stderr + uninstall_proc.stdout
     assert not installed.exists()
 

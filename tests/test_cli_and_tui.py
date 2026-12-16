@@ -848,4 +848,91 @@ def test_cli_refresh_if_due_apply_restart_exits_zero_when_skipped_same_day(
     _ = capsys.readouterr()
 
 
+def test_readonly_commands_do_not_create_state_db_and_handle_p_oserror(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from mochy_discover import tui
+    from mochy_discover.tui import load_tui_state
+
+    ro_dir = tmp_path / "readonly_fresh"
+    ro_dir.mkdir()
+    save_config(ro_dir, AppConfig(mochy_library_path=tmp_path / "Mochy" / "Library.json"))
+
+    monkeypatch.setattr(
+        "mochy_discover.mochy_io.probe_mochy_status",
+        lambda *_a, **_kw: MochyStatus(running=False, pid=None, exe_path=None, lock_held=False),
+    )
+    monkeypatch.setattr(
+        "mochy_discover.tui.probe_mochy_status",
+        lambda *_a, **_kw: MochyStatus(running=False, pid=None, exe_path=None, lock_held=False),
+    )
+    monkeypatch.setattr("mochy_discover.mcp_client.MochyMcpClient.is_available", lambda _self: False)
+    monkeypatch.setattr("mochy_discover.tui.MochyMcpClient.is_available", lambda _self: False)
+
+    assert main(["--data-dir", str(ro_dir), "--ascii", "status"]) == 0
+    _ = capsys.readouterr()
+    assert not (ro_dir / "state.db").exists()
+
+    assert main(["--data-dir", str(ro_dir), "--ascii", "explain"]) == 0
+    _ = capsys.readouterr()
+    assert not (ro_dir / "state.db").exists()
+
+    _ = load_tui_state(ro_dir)
+    assert not (ro_dir / "state.db").exists()
+
+    # Corrupt state.db must fail cleanly on CLI explain / play / radio (exit 1, not raw traceback)
+    corrupt_dir = tmp_path / "corrupt_state"
+    corrupt_dir.mkdir()
+    save_config(corrupt_dir, AppConfig(mochy_library_path=tmp_path / "Mochy" / "Library.json"))
+    (corrupt_dir / "state.db").write_bytes(b"not-a-valid-sqlite-database")
+
+    assert main(["--data-dir", str(corrupt_dir), "--ascii", "explain"]) == 1
+    out_exp_err = capsys.readouterr().out
+    assert "Error:" in out_exp_err
+
+    assert main(["--data-dir", str(corrupt_dir), "--ascii", "play", "daily"]) == 1
+    out_play_err = capsys.readouterr().out
+    assert "Error:" in out_play_err
+
+    async def _fail_radio_sqlite(*_a: Any, **_kw: Any) -> Any:
+        raise sqlite3.DatabaseError("corrupt radio db")
+
+    monkeypatch.setattr("mochy_discover.engine.pipeline.run_smart_radio", _fail_radio_sqlite)
+    assert main(["--data-dir", str(corrupt_dir), "--ascii", "radio", "--seed", "test"]) == 1
+    out_radio_err = capsys.readouterr().out
+    assert "Error:" in out_radio_err
+
+    # TUI [p] must catch OSError cleanly and flush buffered keypresses after blocking actions
+    frames: list[str] = []
+    monkeypatch.setattr("mochy_discover.tui._present_frame", lambda _c, f: frames.append(f))
+
+    def _raise_oserror(*_a: Any, **_kw: Any) -> Any:
+        raise PermissionError("Library file locked by host")
+
+    monkeypatch.setattr("mochy_discover.engine.pipeline.run_play_playlist", _raise_oserror)
+    if hasattr(tui, "run_play_playlist"):
+        monkeypatch.setattr("mochy_discover.tui.run_play_playlist", _raise_oserror)
+
+    flushed: list[str] = []
+    if hasattr(tui, "_flush_pending_keys"):
+        monkeypatch.setattr("mochy_discover.tui._flush_pending_keys", lambda: flushed.append("flushed"))
+
+    keys = iter(["p", "q"])
+    monkeypatch.setattr("mochy_discover.tui._read_key", lambda: next(keys, "q"))
+    assert run_tui(ro_dir, ascii_only=True) == 0
+    assert any("Error: Library file locked by host" in f for f in frames)
+    assert flushed == ["flushed"]
+
+
+def test_wrap_cell_preserves_every_wide_cjk_char_on_odd_width() -> None:
+    from mochy_discover.tui import _wrap_cell
+
+    word = "日本語日本語日本語"
+    wrapped = _wrap_cell(word, 7, 4, ascii_only=False)
+    reconstructed = "".join(line.strip() for line in wrapped)
+    assert reconstructed == word
+    assert all(cell_len(line) == 7 for line in wrapped)
+
+
 

@@ -18,7 +18,7 @@ from typing import Any, Literal
 from mochy_discover.clients.deezer import DeezerClient
 from mochy_discover.clients.innertube import InnerTubeClient
 from mochy_discover.config import MANAGED_PLAYLIST_IDS, AppConfig, load_config, save_config
-from mochy_discover.db import StateStore
+from mochy_discover.db import StateStore, read_state_snapshot
 from mochy_discover.engine.bandit import evaluate_feedback
 from mochy_discover.engine.ranker import assemble_daily_playlists, assemble_smart_radio, rank_candidates
 from mochy_discover.engine.retrieval import retrieve_candidates, retrieve_radio_candidates
@@ -680,6 +680,44 @@ def _playlist_from_library(library: LibraryData, playlist_id: str) -> ManagedPla
     )
 
 
+def load_active_playlists(
+    data_dir: Path,
+    cfg: AppConfig,
+    *,
+    staged_playlists: list[ManagedPlaylist] | None = None,
+    library: LibraryData | None = None,
+) -> list[ManagedPlaylist]:
+    """Load active managed playlists, preferring staged playlists and filling missing IDs from Library.json."""
+    base_dir = Path(data_dir)
+    staged_list = (
+        list(staged_playlists)
+        if staged_playlists is not None
+        else read_state_snapshot(
+            base_dir / "state.db", cfg.novelty_window_days
+        ).staged_playlists
+    )
+    by_id: dict[str, ManagedPlaylist] = {pl.id: pl for pl in staged_list}
+    missing_ids = [pid for pid in MANAGED_PLAYLIST_IDS if pid not in by_id]
+    if missing_ids and (library is not None or cfg.mochy_library_path.exists()):
+        lib_data = library if library is not None else load_library(cfg.mochy_library_path)
+        for pid in missing_ids:
+            lib_pl = _playlist_from_library(lib_data, pid)
+            if lib_pl is not None:
+                by_id[pid] = lib_pl
+
+    ordered: list[ManagedPlaylist] = []
+    seen: set[str] = set()
+    for pl in staged_list:
+        if pl.id not in seen:
+            ordered.append(pl)
+            seen.add(pl.id)
+    for pid in MANAGED_PLAYLIST_IDS:
+        if pid not in seen and pid in by_id:
+            ordered.append(by_id[pid])
+            seen.add(pid)
+    return ordered
+
+
 def run_play_playlist(
     data_dir: Path,
     target: str,
@@ -690,19 +728,19 @@ def run_play_playlist(
     base_dir = Path(data_dir)
     cfg = load_config(base_dir)
 
-    store = StateStore(base_dir / "state.db")
-    try:
-        staged = store.load_staged_playlists()
-    finally:
-        store.close()
-
-    selected: ManagedPlaylist | None = None
-    if staged:
-        selected = next((pl for pl in staged if pl.id == playlist_id), None)
-    else:
+    snapshot = read_state_snapshot(base_dir / "state.db", cfg.novelty_window_days)
+    staged = snapshot.staged_playlists
+    selected: ManagedPlaylist | None = next(
+        (pl for pl in staged if pl.id == playlist_id), None
+    )
+    if selected is None:
         if not cfg.mochy_library_path.exists():
-            raise FileNotFoundError(
-                f"No staged playlists found and Mochy Library.json does not exist at {cfg.mochy_library_path}."
+            if not staged:
+                raise FileNotFoundError(
+                    f"No staged playlists found and Mochy Library.json does not exist at {cfg.mochy_library_path}."
+                )
+            raise ValueError(
+                f"Playlist {playlist_id!r} was not found. Run 'mochy-discover refresh' first."
             )
         library = load_library(cfg.mochy_library_path)
         selected = _playlist_from_library(library, playlist_id)

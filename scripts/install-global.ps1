@@ -64,7 +64,8 @@ function Resolve-TargetScriptsDir {
     $userEntries = @()
     if (-not [string]::IsNullOrWhiteSpace($userPathRaw)) {
         foreach ($entry in ($userPathRaw -split ';')) {
-            $norm = Normalize-DirPath $entry
+            $expanded = [Environment]::ExpandEnvironmentVariables($entry)
+            $norm = Normalize-DirPath $expanded
             if (-not [string]::IsNullOrWhiteSpace($norm)) {
                 $userEntries += $norm
             }
@@ -86,7 +87,14 @@ function Resolve-TargetScriptsDir {
     }
 
     foreach ($candidate in $userEntries) {
-        if (($candidate -like "*Python*\Scripts") -and (Test-Path -LiteralPath $candidate -PathType Container)) {
+        $parentDir = Split-Path -Parent $candidate
+        $siblingPython = if ([string]::IsNullOrWhiteSpace($parentDir)) { "" } else { Join-Path $parentDir "python.exe" }
+        if (
+            ($candidate -like "*Python*\Scripts") -and
+            (Test-Path -LiteralPath $candidate -PathType Container) -and
+            (-not [string]::IsNullOrWhiteSpace($siblingPython)) -and
+            (Test-Path -LiteralPath $siblingPython -PathType Leaf)
+        ) {
             return $candidate
         }
     }

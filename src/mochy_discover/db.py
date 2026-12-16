@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,159 @@ WEEK_MS = 7 * DAY_MS
 DEFAULT_ALPHA = 2.0
 DEFAULT_BETA = 2.0
 WEEKLY_DECAY = 0.95
+
+
+@dataclass(frozen=True, slots=True)
+class StateSnapshot:
+    """Read-only snapshot of persisted discovery state without creating or mutating state.db."""
+
+    exists: bool
+    pending_staged: bool
+    last_refresh_date: str | None
+    staged_playlists: list[ManagedPlaylist]
+    arms: list[dict[str, Any]]
+    arm_outcomes: dict[str, dict[str, int]]
+    novelty_count: int
+    injected_count: int
+
+
+def _decode_staged_rows(rows: Iterable[sqlite3.Row]) -> list[ManagedPlaylist]:
+    playlists: list[ManagedPlaylist] = []
+    for r in rows:
+        raw_tracks = json.loads(r["song_items_json"])
+        tracks = [RankedTrack.from_dict(item) for item in raw_tracks]
+        playlists.append(
+            ManagedPlaylist(
+                id=str(r["playlist_id"]),
+                name=str(r["name"]),
+                description=str(r["description"]),
+                cover=str(r["cover"]),
+                tracks=tracks,
+                generated_at_ms=int(r["generated_at"]),
+            )
+        )
+    return playlists
+
+
+def read_state_snapshot(
+    db_path: Path,
+    novelty_window_days: int = 30,
+    now_ms: int | None = None,
+) -> StateSnapshot:
+    """Read discovery state via SQLite ?mode=ro without creating state.db when absent."""
+    effective_now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    db_file = Path(db_path)
+    if not db_file.exists():
+        return StateSnapshot(
+            exists=False,
+            pending_staged=False,
+            last_refresh_date=None,
+            staged_playlists=[],
+            arms=[],
+            arm_outcomes={},
+            novelty_count=0,
+            injected_count=0,
+        )
+
+    uri = f"{db_file.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+
+        staged_playlists: list[ManagedPlaylist] = []
+        pending_staged = False
+        if "staged_playlists" in tables:
+            staged_rows = conn.execute(
+                """
+                SELECT playlist_id, name, description, cover, song_items_json, generated_at, applied_at
+                FROM staged_playlists
+                ORDER BY sort_order ASC, playlist_id ASC
+                """
+            ).fetchall()
+            staged_playlists = _decode_staged_rows(staged_rows)
+            pending_staged = any(r["applied_at"] is None for r in staged_rows)
+
+        last_refresh_date: str | None = None
+        if "meta" in tables:
+            meta_row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'last_refresh_date'"
+            ).fetchone()
+            if meta_row is not None and meta_row["value"] is not None:
+                last_refresh_date = str(meta_row["value"])
+
+        arms: list[dict[str, Any]] = []
+        if "bandit_arms" in tables:
+            arm_rows = conn.execute(
+                "SELECT arm_id, alpha, beta, updated_at FROM bandit_arms ORDER BY arm_id ASC"
+            ).fetchall()
+            arms = [
+                {
+                    "arm_id": str(r["arm_id"]),
+                    "alpha": float(r["alpha"]),
+                    "beta": float(r["beta"]),
+                    "updated_at": int(r["updated_at"]),
+                }
+                for r in arm_rows
+            ]
+
+        arm_outcomes: dict[str, dict[str, int]] = {}
+        novelty_count = 0
+        if "recommended_history" in tables:
+            out_rows = conn.execute(
+                """
+                SELECT arm, outcome, COUNT(*) AS cnt
+                FROM recommended_history
+                WHERE outcome IS NOT NULL
+                GROUP BY arm, outcome
+                """
+            ).fetchall()
+            for arm, outcome, cnt in out_rows:
+                bucket = arm_outcomes.setdefault(
+                    str(arm), {"liked": 0, "completed": 0, "skipped": 0}
+                )
+                out_str = str(outcome)
+                count_val = int(cnt)
+                if "liked" in out_str:
+                    bucket["liked"] += count_val
+                if "completed" in out_str:
+                    bucket["completed"] += count_val
+                if "skipped" in out_str:
+                    bucket["skipped"] += count_val
+
+            cutoff_ms = effective_now - int(novelty_window_days) * DAY_MS
+            nov_row = conn.execute(
+                "SELECT COUNT(DISTINCT video_id) AS cnt FROM recommended_history WHERE recommended_at >= ?",
+                (cutoff_ms,),
+            ).fetchone()
+            if nov_row is not None:
+                novelty_count = int(nov_row["cnt"])
+
+        injected_count = 0
+        if "injected_songs" in tables:
+            inj_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM injected_songs"
+            ).fetchone()
+            if inj_row is not None:
+                injected_count = int(inj_row["cnt"])
+
+        return StateSnapshot(
+            exists=True,
+            pending_staged=pending_staged,
+            last_refresh_date=last_refresh_date,
+            staged_playlists=staged_playlists,
+            arms=arms,
+            arm_outcomes=arm_outcomes,
+            novelty_count=novelty_count,
+            injected_count=injected_count,
+        )
+    finally:
+        conn.close()
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS api_cache (
@@ -392,21 +547,7 @@ class StateStore:
             ORDER BY sort_order ASC, playlist_id ASC
             """
         ).fetchall()
-        playlists: list[ManagedPlaylist] = []
-        for r in rows:
-            raw_tracks = json.loads(r["song_items_json"])
-            tracks = [RankedTrack.from_dict(item) for item in raw_tracks]
-            playlists.append(
-                ManagedPlaylist(
-                    id=str(r["playlist_id"]),
-                    name=str(r["name"]),
-                    description=str(r["description"]),
-                    cover=str(r["cover"]),
-                    tracks=tracks,
-                    generated_at_ms=int(r["generated_at"]),
-                )
-            )
-        return playlists
+        return _decode_staged_rows(rows)
 
     def has_pending_staged(self) -> bool:
         row = self._conn.execute(

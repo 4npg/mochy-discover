@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -385,7 +386,7 @@ def _cmd_radio(args: argparse.Namespace, data_dir: Path) -> int:
                 position=args.position,
             )
         )
-    except (McpUnavailableError, McpError, FileNotFoundError, RuntimeError, ValueError) as exc:
+    except (McpUnavailableError, McpError, OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}")
         return 1
 
@@ -421,7 +422,7 @@ def _cmd_play(args: argparse.Namespace, data_dir: Path) -> int:
 
     try:
         _, msg = run_play_playlist(data_dir, target=args.target, replace=args.replace)
-    except (McpUnavailableError, McpError, FileNotFoundError, RuntimeError, ValueError) as exc:
+    except (McpUnavailableError, McpError, OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}")
         return 1
 
@@ -429,31 +430,15 @@ def _cmd_play(args: argparse.Namespace, data_dir: Path) -> int:
     return 0
 
 
-def _load_explain_playlists(data_dir: Path, cfg: AppConfig) -> list[Any]:
-    from mochy_discover.db import StateStore
-
-    with StateStore(data_dir / "state.db") as store:
-        staged = store.load_staged_playlists()
-    if staged:
-        return staged
-
-    if cfg.mochy_library_path.exists():
-        from mochy_discover.engine.pipeline import _playlist_from_library
-        from mochy_discover.mochy_io import load_library
-
-        library = load_library(cfg.mochy_library_path)
-        found = []
-        for pid in MANAGED_PLAYLIST_IDS:
-            pl = _playlist_from_library(library, pid)
-            if pl is not None:
-                found.append(pl)
-        return found
-    return []
-
-
 def _cmd_explain(args: argparse.Namespace, data_dir: Path) -> int:
+    from mochy_discover.engine.pipeline import load_active_playlists
+
     cfg = load_config(data_dir)
-    playlists = _load_explain_playlists(data_dir, cfg)
+    try:
+        playlists = load_active_playlists(data_dir, cfg)
+    except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+        print(f"Error: {exc}")
+        return 1
     if args.target is not None:
         target_id = _TARGET_TO_ID[args.target]
         playlists = [pl for pl in playlists if pl.id == target_id]
@@ -472,10 +457,9 @@ def _cmd_explain(args: argparse.Namespace, data_dir: Path) -> int:
 def _cmd_status(args: argparse.Namespace, data_dir: Path) -> int:
     from rich.table import Table
 
-    from mochy_discover.db import StateStore
+    from mochy_discover.db import read_state_snapshot
     from mochy_discover.mcp_client import MochyMcpClient
     from mochy_discover.mochy_io import load_library, probe_mochy_status
-    from mochy_discover.tui import read_arm_outcome_counts
 
     cfg = load_config(data_dir)
     mochy_status = probe_mochy_status(
@@ -485,15 +469,14 @@ def _cmd_status(args: argparse.Namespace, data_dir: Path) -> int:
 
     db_path = data_dir / "state.db"
     now_ms = int(time.time() * 1000)
-    with StateStore(db_path) as store:
-        pending_staged = store.has_pending_staged()
-        last_refresh = store.last_refresh_date()
-        staged_pls = store.load_staged_playlists()
-        arms = store.all_arms()
-        novelty_count = len(store.recent_recommended_ids(cfg.novelty_window_days, now_ms))
-        injected_count = len(store.all_injected_song_ids())
-
-    outcomes = read_arm_outcome_counts(db_path)
+    snapshot = read_state_snapshot(db_path, cfg.novelty_window_days, now_ms)
+    pending_staged = snapshot.pending_staged
+    last_refresh = snapshot.last_refresh_date
+    staged_pls = snapshot.staged_playlists
+    arms = snapshot.arms
+    novelty_count = snapshot.novelty_count
+    injected_count = snapshot.injected_count
+    outcomes = snapshot.arm_outcomes
 
     console = _make_console(ascii_only=args.ascii)
     box_style = _table_box(ascii_only=args.ascii)

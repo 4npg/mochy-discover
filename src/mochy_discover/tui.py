@@ -13,12 +13,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rich.cells import cell_len, set_cell_size
+from rich.cells import cell_len, chop_cells, set_cell_size
 from rich.console import Console
 
 from mochy_discover import __version__
 from mochy_discover.config import MANAGED_PLAYLIST_IDS, AppConfig, load_config
-from mochy_discover.db import StateStore
+from mochy_discover.db import read_state_snapshot
 from mochy_discover.mcp_client import McpError, McpUnavailableError, MochyMcpClient
 from mochy_discover.mochy_io import load_library, probe_mochy_status
 from mochy_discover.models import (
@@ -183,14 +183,15 @@ def _wrap_cell(
             idx += 1
             continue
         if not current:
-            # Single long word on empty line: hard-fit if last line, else slice sliceable chunk.
+            # Single long word on empty line: hard-fit if last line, else split on cell boundaries.
             if len(lines) == max_lines - 1:
                 lines.append(_fit_cell(" ".join(words[idx:]), line_width, ascii_only=ascii_only))
                 current = ""
                 break
-            chunk = set_cell_size(word, line_width)
-            while len(chunk) > line_width:
-                chunk = chunk[:-1]
+            pieces = chop_cells(word, line_width)
+            chunk = pieces[0] if pieces else ""
+            if not chunk:
+                chunk = word[:1]
             lines.append(_fit_cell(chunk, line_width, ascii_only=ascii_only))
             rest = word[len(chunk) :]
             words[idx] = rest if rest else ""
@@ -315,40 +316,38 @@ def _derive_clusters_from_playlists(
 
 def read_arm_outcome_counts(db_path: Path) -> dict[str, dict[str, int]]:
     """Read-only summary of Bandit outcome counts from recommended_history."""
-    if not db_path.exists():
-        return {}
-    conn: sqlite3.Connection | None = None
     try:
-        uri = f"{db_path.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
-        rows = conn.execute(
-            """
-            SELECT arm, outcome, COUNT(*) AS cnt
-            FROM recommended_history
-            WHERE outcome IS NOT NULL
-            GROUP BY arm, outcome
-            """
-        ).fetchall()
-    except (sqlite3.Error, ValueError):
+        return read_state_snapshot(Path(db_path)).arm_outcomes
+    except (OSError, sqlite3.Error, ValueError):
         return {}
-    finally:
-        if conn is not None:
-            conn.close()
 
-    stats: dict[str, dict[str, int]] = {}
-    for arm, outcome, cnt in rows:
-        bucket = stats.setdefault(
-            str(arm), {"liked": 0, "completed": 0, "skipped": 0}
-        )
-        out_str = str(outcome)
-        count_val = int(cnt)
-        if "liked" in out_str:
-            bucket["liked"] += count_val
-        if "completed" in out_str:
-            bucket["completed"] += count_val
-        if "skipped" in out_str:
-            bucket["skipped"] += count_val
-    return stats
+
+def _flush_pending_keys() -> None:
+    """Drain queued keypresses buffered during blocking TUI operations."""
+    if sys.platform == "win32":
+        try:
+            import msvcrt
+        except ImportError:
+            return
+        kbhit = getattr(msvcrt, "kbhit", None)
+        getwch = getattr(msvcrt, "getwch", None)
+        if not callable(kbhit) or not callable(getwch):
+            return
+        for _ in range(256):
+            try:
+                if not kbhit():
+                    break
+                getwch()
+            except OSError:
+                break
+        return
+    try:
+        import termios
+
+        if sys.stdin.isatty():
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except (ImportError, OSError, ValueError, AttributeError):
+        pass
 
 
 def load_tui_state(
@@ -366,18 +365,21 @@ def load_tui_state(
 
     db_path = base_dir / "state.db"
     now_ms = int(time.time() * 1000)
-    with StateStore(db_path) as store:
-        sync_staged = store.has_pending_staged()
-        last_refresh = store.last_refresh_date()
-        playlists = store.load_staged_playlists()
-        arms = store.all_arms()
-        novelty_count = len(store.recent_recommended_ids(cfg.novelty_window_days, now_ms))
+    snapshot = read_state_snapshot(db_path, cfg.novelty_window_days, now_ms)
+    sync_staged = snapshot.pending_staged
+    last_refresh = snapshot.last_refresh_date
+    staged_playlists = snapshot.staged_playlists
+    arms = snapshot.arms
+    novelty_count = snapshot.novelty_count
 
-    arm_outcomes = read_arm_outcome_counts(db_path)
+    arm_outcomes = snapshot.arm_outcomes
     for arm in arms:
         arm["outcomes"] = arm_outcomes.get(str(arm["arm_id"]), {})
 
+    from mochy_discover.engine.pipeline import load_active_playlists
+
     library_stats: dict[str, int] = {}
+    playlists = list(staged_playlists)
     if cfg.mochy_library_path.exists():
         try:
             library = load_library(cfg.mochy_library_path)
@@ -387,15 +389,12 @@ def load_tui_state(
                 "skips": len(library.skips),
                 "playlists": len(library.playlists),
             }
-            if not playlists:
-                from mochy_discover.engine.pipeline import _playlist_from_library
-
-                loaded: list[ManagedPlaylist] = []
-                for pid in MANAGED_PLAYLIST_IDS:
-                    pl = _playlist_from_library(library, pid)
-                    if pl is not None:
-                        loaded.append(pl)
-                playlists = loaded
+            playlists = load_active_playlists(
+                base_dir,
+                cfg,
+                staged_playlists=staged_playlists,
+                library=library,
+            )
         except (OSError, ValueError):
             library_stats = {}
 
@@ -952,6 +951,8 @@ def run_tui(data_dir: Path, ascii_only: bool = False) -> int:
                 state.status_message = res.message
             except Exception as exc:
                 state.status_message = f"Error: {exc}"
+            finally:
+                _flush_pending_keys()
             state = load_tui_state(base_dir, prev=state)
             continue
 
@@ -963,6 +964,8 @@ def run_tui(data_dir: Path, ascii_only: bool = False) -> int:
                 state.status_message = msg
             except Exception as exc:
                 state.status_message = f"Error: {exc}"
+            finally:
+                _flush_pending_keys()
             state = load_tui_state(base_dir, prev=state)
             continue
 
@@ -972,8 +975,10 @@ def run_tui(data_dir: Path, ascii_only: bool = False) -> int:
             try:
                 _, msg = run_play_playlist(base_dir, target=target)
                 state.status_message = msg
-            except (McpUnavailableError, McpError, FileNotFoundError, RuntimeError, ValueError) as exc:
+            except (McpUnavailableError, McpError, OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
                 state.status_message = f"Error: {exc}"
+            finally:
+                _flush_pending_keys()
             state = load_tui_state(base_dir, prev=state)
             continue
 
@@ -987,5 +992,7 @@ def run_tui(data_dir: Path, ascii_only: bool = False) -> int:
                 state.status_message = f"Error: {exc}"
             except Exception as exc:
                 state.status_message = f"Error: {exc}"
+            finally:
+                _flush_pending_keys()
             state = load_tui_state(base_dir, prev=state)
             continue

@@ -1048,3 +1048,89 @@ async def test_smart_radio_explicit_seed_end_position_and_cleanup_on_failure(
     assert _StubDeezerClient.closed_count == 1
     assert _EmptySearchInnerTube.closed_count == 1
 
+
+def test_run_play_playlist_falls_back_to_library_when_staged_is_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mochy_discover.models import LibrarySong, LocalPlaylist
+
+    data_dir = tmp_path / "data"
+    mochy_dir = tmp_path / "mochy"
+    data_dir.mkdir(parents=True)
+    mochy_dir.mkdir(parents=True)
+    lib_path = mochy_dir / "Library.json"
+    save_config(data_dir, AppConfig(mochy_library_path=lib_path))
+
+    mix1_song = _song("mix1vid0001", "Mix One Fallback", "Fallback Artist")
+    lib_payload = {
+        "songs": {
+            mix1_song.id: LibrarySong(
+                id=mix1_song.id,
+                item=mix1_song,
+                liked_at=None,
+                last_played_at=None,
+                play_count=0,
+                listened_ms=0,
+            ).to_mochy_dict(),
+        },
+        "events": [],
+        "skips": [],
+        "playlists": [
+            LocalPlaylist(
+                id=MANAGED_PLAYLIST_IDS[1],
+                name="Daily Mix 1",
+                created_at=1_797_300_000_000,
+                song_ids=[mix1_song.id],
+                cover="gt",
+                description="Fallback mix 1",
+            ).to_mochy_dict(),
+        ],
+    }
+    lib_path.write_text(json.dumps(lib_payload), encoding="utf-8")
+
+    now_ms = 1_797_300_000_000
+    daily_only = ManagedPlaylist(
+        id=MANAGED_PLAYLIST_IDS[0],
+        name="Discover Daily",
+        description="Daily only",
+        cover="bl",
+        tracks=[
+            RankedTrack(
+                song=_song("dailyvid001", "Daily Only Track", "Daily Artist"),
+                score=0.9,
+                arm_id="cluster_1:2hop_deezer",
+                layer="same_eco",
+                cluster_id="cluster_1",
+                reason="staged daily",
+            )
+        ],
+        generated_at_ms=now_ms,
+    )
+    with StateStore(data_dir / "state.db") as store:
+        store.save_staged_playlists([daily_only], now_ms)
+
+    pushed: list[list[str]] = []
+
+    class _FakePlayMcp:
+        def play_tracks(
+            self, video_ids: list[str], replace: bool = False
+        ) -> list[dict[str, Any]]:
+            pushed.append(list(video_ids))
+            return [{"added": len(video_ids), "replace": replace}]
+
+    monkeypatch.setattr("mochy_discover.engine.pipeline.MochyMcpClient", _FakePlayMcp)
+    selected, _msg = run_play_playlist(data_dir, target="mix1")
+    assert selected.id == MANAGED_PLAYLIST_IDS[1]
+    assert [t.song.id for t in selected.tracks] == [mix1_song.id]
+    assert pushed == [[mix1_song.id]]
+
+    # Fresh workspace with no state.db must still play from Library.json without creating state.db
+    fresh_data_dir = tmp_path / "fresh_data"
+    fresh_data_dir.mkdir()
+    save_config(fresh_data_dir, AppConfig(mochy_library_path=lib_path))
+    pushed.clear()
+    selected_fresh, _ = run_play_playlist(fresh_data_dir, target="mix1")
+    assert selected_fresh.id == MANAGED_PLAYLIST_IDS[1]
+    assert pushed == [[mix1_song.id]]
+    assert not (fresh_data_dir / "state.db").exists()
+
