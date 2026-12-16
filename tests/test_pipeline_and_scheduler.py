@@ -1052,6 +1052,8 @@ async def test_smart_radio_explicit_seed_end_position_and_cleanup_on_failure(
 def test_run_play_playlist_falls_back_to_library_when_staged_is_partial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from mochy_discover.config import load_config
+    from mochy_discover.engine.pipeline import load_active_playlists
     from mochy_discover.models import LibrarySong, LocalPlaylist
 
     data_dir = tmp_path / "data"
@@ -1109,6 +1111,10 @@ def test_run_play_playlist_falls_back_to_library_when_staged_is_partial(
     with StateStore(data_dir / "state.db") as store:
         store.save_staged_playlists([daily_only], now_ms)
 
+    # load_active_playlists must keep ONLY active staged playlists when staged_playlists is non-empty
+    active = load_active_playlists(data_dir, load_config(data_dir))
+    assert [pl.id for pl in active] == [MANAGED_PLAYLIST_IDS[0]]
+
     pushed: list[list[str]] = []
 
     class _FakePlayMcp:
@@ -1128,9 +1134,11 @@ def test_run_play_playlist_falls_back_to_library_when_staged_is_partial(
     fresh_data_dir = tmp_path / "fresh_data"
     fresh_data_dir.mkdir()
     save_config(fresh_data_dir, AppConfig(mochy_library_path=lib_path))
+    active_fresh = load_active_playlists(fresh_data_dir, load_config(fresh_data_dir))
+    assert [pl.id for pl in active_fresh] == [MANAGED_PLAYLIST_IDS[1]]
     pushed.clear()
     selected_fresh, _ = run_play_playlist(fresh_data_dir, target="mix1")
     assert selected_fresh.id == MANAGED_PLAYLIST_IDS[1]
     assert pushed == [[mix1_song.id]]
-    assert not (fresh_data_dir / "state.db").exists()
+    assert {p.name for p in fresh_data_dir.iterdir()} == {"config.toml"}
 

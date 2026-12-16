@@ -51,6 +51,19 @@ def _decode_staged_rows(rows: Iterable[sqlite3.Row]) -> list[ManagedPlaylist]:
     return playlists
 
 
+def _empty_state_snapshot() -> StateSnapshot:
+    return StateSnapshot(
+        exists=False,
+        pending_staged=False,
+        last_refresh_date=None,
+        staged_playlists=[],
+        arms=[],
+        arm_outcomes={},
+        novelty_count=0,
+        injected_count=0,
+    )
+
+
 def read_state_snapshot(
     db_path: Path,
     novelty_window_days: int = 30,
@@ -59,22 +72,14 @@ def read_state_snapshot(
     """Read discovery state via SQLite ?mode=ro without creating state.db when absent."""
     effective_now = int(time.time() * 1000) if now_ms is None else int(now_ms)
     db_file = Path(db_path)
-    if not db_file.exists():
-        return StateSnapshot(
-            exists=False,
-            pending_staged=False,
-            last_refresh_date=None,
-            staged_playlists=[],
-            arms=[],
-            arm_outcomes={},
-            novelty_count=0,
-            injected_count=0,
-        )
+    if not db_file.is_file():
+        return _empty_state_snapshot()
 
-    uri = f"{db_file.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=10.0)
-    conn.row_factory = sqlite3.Row
+    conn: sqlite3.Connection | None = None
     try:
+        uri = f"{db_file.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+        conn.row_factory = sqlite3.Row
         tables = {
             str(r[0])
             for r in conn.execute(
@@ -168,8 +173,11 @@ def read_state_snapshot(
             novelty_count=novelty_count,
             injected_count=injected_count,
         )
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+        return _empty_state_snapshot()
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS api_cache (

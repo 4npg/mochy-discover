@@ -687,7 +687,7 @@ def load_active_playlists(
     staged_playlists: list[ManagedPlaylist] | None = None,
     library: LibraryData | None = None,
 ) -> list[ManagedPlaylist]:
-    """Load active managed playlists, preferring staged playlists and filling missing IDs from Library.json."""
+    """Return active staged playlists, or fall back to Library.json when none are staged."""
     base_dir = Path(data_dir)
     staged_list = (
         list(staged_playlists)
@@ -696,26 +696,18 @@ def load_active_playlists(
             base_dir / "state.db", cfg.novelty_window_days
         ).staged_playlists
     )
-    by_id: dict[str, ManagedPlaylist] = {pl.id: pl for pl in staged_list}
-    missing_ids = [pid for pid in MANAGED_PLAYLIST_IDS if pid not in by_id]
-    if missing_ids and (library is not None or cfg.mochy_library_path.exists()):
+    if staged_list:
+        return staged_list
+
+    if library is not None or cfg.mochy_library_path.exists():
         lib_data = library if library is not None else load_library(cfg.mochy_library_path)
-        for pid in missing_ids:
+        loaded: list[ManagedPlaylist] = []
+        for pid in MANAGED_PLAYLIST_IDS:
             lib_pl = _playlist_from_library(lib_data, pid)
             if lib_pl is not None:
-                by_id[pid] = lib_pl
-
-    ordered: list[ManagedPlaylist] = []
-    seen: set[str] = set()
-    for pl in staged_list:
-        if pl.id not in seen:
-            ordered.append(pl)
-            seen.add(pl.id)
-    for pid in MANAGED_PLAYLIST_IDS:
-        if pid not in seen and pid in by_id:
-            ordered.append(by_id[pid])
-            seen.add(pid)
-    return ordered
+                loaded.append(lib_pl)
+        return loaded
+    return []
 
 
 def run_play_playlist(

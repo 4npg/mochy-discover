@@ -872,24 +872,44 @@ def test_readonly_commands_do_not_create_state_db_and_handle_p_oserror(
 
     assert main(["--data-dir", str(ro_dir), "--ascii", "status"]) == 0
     _ = capsys.readouterr()
-    assert not (ro_dir / "state.db").exists()
+    assert {p.name for p in ro_dir.iterdir()} == {"config.toml"}
 
     assert main(["--data-dir", str(ro_dir), "--ascii", "explain"]) == 0
     _ = capsys.readouterr()
-    assert not (ro_dir / "state.db").exists()
+    assert {p.name for p in ro_dir.iterdir()} == {"config.toml"}
 
     _ = load_tui_state(ro_dir)
-    assert not (ro_dir / "state.db").exists()
+    assert {p.name for p in ro_dir.iterdir()} == {"config.toml"}
 
-    # Corrupt state.db must fail cleanly on CLI explain / play / radio (exit 1, not raw traceback)
+    # Corrupt state.db degrades cleanly to empty defaults in read_state_snapshot consumers
     corrupt_dir = tmp_path / "corrupt_state"
     corrupt_dir.mkdir()
     save_config(corrupt_dir, AppConfig(mochy_library_path=tmp_path / "Mochy" / "Library.json"))
     (corrupt_dir / "state.db").write_bytes(b"not-a-valid-sqlite-database")
 
-    assert main(["--data-dir", str(corrupt_dir), "--ascii", "explain"]) == 1
+    assert main(["--data-dir", str(corrupt_dir), "--ascii", "status"]) == 0
+    _ = capsys.readouterr()
+
+    st_corrupt = load_tui_state(corrupt_dir)
+    assert st_corrupt.playlists == []
+    assert st_corrupt.bandit_arms == []
+
+    assert main(["--data-dir", str(corrupt_dir), "--ascii", "explain"]) == 0
+    _ = capsys.readouterr()
+
+    assert main(["--data-dir", str(corrupt_dir), "--ascii", "explain", "daily"]) == 1
     out_exp_err = capsys.readouterr().out
     assert "Error:" in out_exp_err
+
+    # Corrupt Library.json on explain / missing Library on play / sqlite3.Error on radio fail cleanly
+    bad_lib_dir = tmp_path / "bad_lib"
+    bad_lib_dir.mkdir()
+    bad_lib = tmp_path / "MochyBad" / "Library.json"
+    bad_lib.parent.mkdir()
+    bad_lib.write_text("{not-json", encoding="utf-8")
+    save_config(bad_lib_dir, AppConfig(mochy_library_path=bad_lib))
+    assert main(["--data-dir", str(bad_lib_dir), "--ascii", "explain"]) == 1
+    assert "Error:" in capsys.readouterr().out
 
     assert main(["--data-dir", str(corrupt_dir), "--ascii", "play", "daily"]) == 1
     out_play_err = capsys.readouterr().out
@@ -903,26 +923,42 @@ def test_readonly_commands_do_not_create_state_db_and_handle_p_oserror(
     out_radio_err = capsys.readouterr().out
     assert "Error:" in out_radio_err
 
-    # TUI [p] must catch OSError cleanly and flush buffered keypresses after blocking actions
-    frames: list[str] = []
-    monkeypatch.setattr("mochy_discover.tui._present_frame", lambda _c, f: frames.append(f))
+    # Direct _flush_pending_keys drain test on fake Windows msvcrt buffer
+    import types
 
-    def _raise_oserror(*_a: Any, **_kw: Any) -> Any:
-        raise PermissionError("Library file locked by host")
+    buffered = ["j", "k", "r"]
+    drain_msvcrt = types.SimpleNamespace(
+        kbhit=lambda: bool(buffered),
+        getwch=lambda: buffered.pop(0),
+    )
+    monkeypatch.setitem(sys.modules, "msvcrt", drain_msvcrt)
+    monkeypatch.setattr(tui.sys, "platform", "win32")
+    tui._flush_pending_keys()
+    assert buffered == []
 
-    monkeypatch.setattr("mochy_discover.engine.pipeline.run_play_playlist", _raise_oserror)
-    if hasattr(tui, "run_play_playlist"):
-        monkeypatch.setattr("mochy_discover.tui.run_play_playlist", _raise_oserror)
+    # TUI [p] must catch OSError & sqlite3.Error cleanly and flush buffered keypresses after blocking actions
+    for raised_exc, expected_msg in (
+        (PermissionError("Library file locked by host"), "Error: Library file locked by host"),
+        (sqlite3.DatabaseError("corrupt db during play"), "Error: corrupt db during play"),
+    ):
+        frames: list[str] = []
+        monkeypatch.setattr("mochy_discover.tui._present_frame", lambda _c, f: frames.append(f))
 
-    flushed: list[str] = []
-    if hasattr(tui, "_flush_pending_keys"):
+        def _raise_err(*_a: Any, exc: Exception = raised_exc, **_kw: Any) -> Any:
+            raise exc
+
+        monkeypatch.setattr("mochy_discover.engine.pipeline.run_play_playlist", _raise_err)
+        if hasattr(tui, "run_play_playlist"):
+            monkeypatch.setattr("mochy_discover.tui.run_play_playlist", _raise_err)
+
+        flushed: list[str] = []
         monkeypatch.setattr("mochy_discover.tui._flush_pending_keys", lambda: flushed.append("flushed"))
 
-    keys = iter(["p", "q"])
-    monkeypatch.setattr("mochy_discover.tui._read_key", lambda: next(keys, "q"))
-    assert run_tui(ro_dir, ascii_only=True) == 0
-    assert any("Error: Library file locked by host" in f for f in frames)
-    assert flushed == ["flushed"]
+        keys = iter(["p", "q"])
+        monkeypatch.setattr("mochy_discover.tui._read_key", lambda: next(keys, "q"))
+        assert run_tui(corrupt_dir, ascii_only=True) == 0
+        assert any(expected_msg in f for f in frames)
+        assert flushed == ["flushed"]
 
 
 def test_wrap_cell_preserves_every_wide_cjk_char_on_odd_width() -> None:
