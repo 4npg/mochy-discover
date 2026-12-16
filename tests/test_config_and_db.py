@@ -282,3 +282,22 @@ def test_state_store_cache_novelty_staged_and_injected(tmp_path: Path) -> None:
     assert store.last_refresh_date() == "2026-12-15"
 
     store.close()
+
+
+def test_human_filter_and_archive_config_defaults_roundtrip_and_ai_keywords(tmp_path: Path) -> None:
+    cfg = load_config(tmp_path)
+    assert cfg.human_filter_mode == "strict"
+    assert cfg.min_artist_fans == 50
+    assert cfg.daily_archive_keep == 14
+    for kw in ("suno", "udio", "ai cover", "ai generated", "nhạc ai"):
+        assert kw in cfg.exclude_keywords
+
+    cfg.human_filter_mode = "standard"
+    cfg.min_artist_fans = 80
+    cfg.daily_archive_keep = 7
+    save_config(tmp_path, cfg)
+
+    reloaded = load_config(tmp_path)
+    assert reloaded.human_filter_mode == "standard"
+    assert reloaded.min_artist_fans == 80
+    assert reloaded.daily_archive_keep == 7

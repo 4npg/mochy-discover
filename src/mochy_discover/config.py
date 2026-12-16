@@ -45,7 +45,21 @@ DEFAULT_EXCLUDE_KEYWORDS: list[str] = [
     "live at",
     "live session",
     "concert",
+    "suno",
+    "udio",
+    "ai cover",
+    "ai version",
+    "ai generated",
+    "ai music",
+    "ai song",
+    "ai vocal",
+    "ai remix",
+    "made with ai",
+    "nhạc ai",
+    "nhac ai",
 ]
+
+VALID_HUMAN_FILTER_MODES: tuple[str, ...] = ("strict", "standard", "off")
 
 DEFAULT_LAYER_WEIGHTS: dict[str, float] = {
     "same_eco": 0.60,
@@ -91,6 +105,9 @@ class AppConfig:
     )
     blocked_artists: list[str] = field(default_factory=list)
     exclude_keywords: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_KEYWORDS))
+    human_filter_mode: str = "strict"
+    min_artist_fans: int = 50
+    daily_archive_keep: int = 14
 
 
 def load_config(data_dir: Path) -> AppConfig:
@@ -134,6 +151,15 @@ def load_config(data_dir: Path) -> AppConfig:
     if isinstance(raw.get("exclude_keywords"), list):
         cfg.exclude_keywords = [str(kw) for kw in raw["exclude_keywords"]]
 
+    if "human_filter_mode" in raw:
+        mode = str(raw["human_filter_mode"]).strip().lower()
+        if mode in VALID_HUMAN_FILTER_MODES:
+            cfg.human_filter_mode = mode
+    if "min_artist_fans" in raw:
+        cfg.min_artist_fans = max(0, int(raw["min_artist_fans"]))
+    if "daily_archive_keep" in raw:
+        cfg.daily_archive_keep = max(0, int(raw["daily_archive_keep"]))
+
     return cfg
 
 
@@ -150,6 +176,9 @@ def save_config(data_dir: Path, cfg: AppConfig) -> Path:
         "max_daily_mixes": int(cfg.max_daily_mixes),
         "mix_novelty_ratio": float(cfg.mix_novelty_ratio),
         "novelty_window_days": int(cfg.novelty_window_days),
+        "human_filter_mode": str(cfg.human_filter_mode),
+        "min_artist_fans": int(cfg.min_artist_fans),
+        "daily_archive_keep": int(cfg.daily_archive_keep),
         "blocked_artists": list(cfg.blocked_artists),
         "exclude_keywords": list(cfg.exclude_keywords),
         "layer_weights": {str(k): float(v) for k, v in cfg.layer_weights.items()},

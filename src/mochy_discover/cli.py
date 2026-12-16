@@ -14,6 +14,7 @@ from typing import Any
 from mochy_discover import __version__
 from mochy_discover.config import (
     MANAGED_PLAYLIST_IDS,
+    VALID_HUMAN_FILTER_MODES,
     AppConfig,
     load_config,
     resolve_data_dir,
@@ -566,6 +567,9 @@ def _print_config(cfg: AppConfig, data_dir: Path, *, ascii_only: bool) -> None:
     table.add_row("max_daily_mixes", str(cfg.max_daily_mixes))
     table.add_row("mix_novelty_ratio", f"{cfg.mix_novelty_ratio:.2f}")
     table.add_row("novelty_window_days", str(cfg.novelty_window_days))
+    table.add_row("human_filter_mode", cfg.human_filter_mode)
+    table.add_row("min_artist_fans", str(cfg.min_artist_fans))
+    table.add_row("daily_archive_keep", str(cfg.daily_archive_keep))
     table.add_row(
         "layer_weights",
         ", ".join(f"{k}={v:.2f}" for k, v in cfg.layer_weights.items()),
@@ -615,6 +619,28 @@ def _apply_config_set(cfg: AppConfig, key: str, value: str) -> None:
         if val < 0:
             raise ValueError("novelty_window_days must be >= 0")
         cfg.novelty_window_days = val
+        return
+
+    if norm_key == "human_filter_mode":
+        mode = raw_val.lower()
+        if mode not in VALID_HUMAN_FILTER_MODES:
+            opts = ", ".join(VALID_HUMAN_FILTER_MODES)
+            raise ValueError(f"human_filter_mode must be one of: {opts}")
+        cfg.human_filter_mode = mode
+        return
+
+    if norm_key == "min_artist_fans":
+        val = int(raw_val)
+        if val < 0:
+            raise ValueError("min_artist_fans must be >= 0")
+        cfg.min_artist_fans = val
+        return
+
+    if norm_key == "daily_archive_keep":
+        val = int(raw_val)
+        if val < 0:
+            raise ValueError("daily_archive_keep must be >= 0")
+        cfg.daily_archive_keep = val
         return
 
     if norm_key == "mochy_library_path":

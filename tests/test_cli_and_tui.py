@@ -971,4 +971,23 @@ def test_wrap_cell_preserves_every_wide_cjk_char_on_odd_width() -> None:
     assert all(cell_len(line) == 7 for line in wrapped)
 
 
+def test_cli_config_set_validates_and_prints_human_filter_and_archive_keys(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data_dir = tmp_path / "data"
+    assert main(["--data-dir", str(data_dir), "config", "set", "human_filter_mode", "standard"]) == 0
+    assert main(["--data-dir", str(data_dir), "config", "set", "min_artist_fans", "75"]) == 0
+    assert main(["--data-dir", str(data_dir), "config", "set", "daily_archive_keep", "10"]) == 0
+    assert main(["--data-dir", str(data_dir), "config", "set", "human_filter_mode", "invalid"]) == 1
+    assert main(["--data-dir", str(data_dir), "config", "set", "min_artist_fans", "-1"]) == 1
+    assert main(["--data-dir", str(data_dir), "config", "set", "daily_archive_keep", "-2"]) == 1
+
+    capsys.readouterr()
+    assert main(["--data-dir", str(data_dir), "--ascii", "config", "show"]) == 0
+    out = capsys.readouterr().out
+    assert "human_filter_mode" in out and "standard" in out
+    assert "min_artist_fans" in out and "75" in out
+    assert "daily_archive_keep" in out and "10" in out
+
+
 

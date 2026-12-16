@@ -458,3 +458,16 @@ async def test_junk_filter_uses_seed_song_title_not_artist_or_bridge_seed_label(
         assert [r.song.id for r in ranked] == ["vid_rmx_02"]
     finally:
         store.close()
+
+
+def test_exported_similarity_helpers_handle_diacritics_and_multi_artists() -> None:
+    from mochy_discover.engine.matcher import (
+        blended_similarity,
+        strip_benign_editions,
+        track_artist_similarity,
+    )
+
+    assert strip_benign_editions("Để Ý (Official Audio)") == "Để Ý"
+    assert blended_similarity("Đêm Giao Mùa", "Dem Giao Mua") >= 0.90
+    assert track_artist_similarity("VSTRA", ["VSTRA", "Tyronee"]) == 1.0
+    assert track_artist_similarity("V-Ballad", ["Olivia Rodrigo"]) < 0.40

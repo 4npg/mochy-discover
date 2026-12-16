@@ -56,7 +56,7 @@ def normalize_text(s: str, strip_diacritics: bool = False) -> str:
     return " ".join(cleaned.split())
 
 
-def _strip_benign_editions(title: str) -> str:
+def strip_benign_editions(title: str) -> str:
     """Remove benign edition tags such as '(Official Audio)' without touching junk keywords."""
     cleaned = unicodedata.normalize("NFKC", title)
     cleaned = _BENIGN_PAREN_RE.sub(" ", cleaned)
@@ -64,9 +64,12 @@ def _strip_benign_editions(title: str) -> str:
     return " ".join(cleaned.split())
 
 
+_strip_benign_editions = strip_benign_editions
+
+
 def canonical_track_key(title: str, primary_artist: str) -> str:
     """Build a normalized `(title, primary_artist)` deduplication key across videoIds."""
-    norm_title = normalize_text(_strip_benign_editions(title), strip_diacritics=False)
+    norm_title = normalize_text(strip_benign_editions(title), strip_diacritics=False)
     norm_artist = normalize_text(primary_artist, strip_diacritics=False)
     return f"{norm_title}::{norm_artist}"
 
@@ -121,7 +124,7 @@ def _pair_similarity(a: str, b: str) -> float:
     return 0.5 * f1 + 0.5 * seq
 
 
-def _blended_similarity(a: str, b: str) -> float:
+def blended_similarity(a: str, b: str) -> float:
     """Compare strings preserving diacritics with a diacritics-stripped fallback."""
     exact_a = normalize_text(a, strip_diacritics=False)
     exact_b = normalize_text(b, strip_diacritics=False)
@@ -133,21 +136,31 @@ def _blended_similarity(a: str, b: str) -> float:
     return max(exact_sim, 0.92 * folded_sim)
 
 
-def _artist_similarity(query_artist: str, candidate: SongItem) -> float:
-    """Score query artist against candidate's lead artist, individual credits, and joined string."""
-    if not query_artist.strip() or not candidate.artists:
+_blended_similarity = blended_similarity
+
+
+def track_artist_similarity(query_artist: str, artist_names: list[str]) -> float:
+    """Score query artist against lead artist, individual credits, and joined string."""
+    if not query_artist.strip() or not artist_names:
         return 0.0
-    lead_sim = _blended_similarity(query_artist, candidate.artists[0].name)
+    lead_sim = blended_similarity(query_artist, artist_names[0])
     other_best = max(
-        (_blended_similarity(query_artist, ref.name) for ref in candidate.artists[1:]),
+        (blended_similarity(query_artist, name) for name in artist_names[1:]),
         default=0.0,
     )
     joined_sim = (
-        _blended_similarity(query_artist, " ".join(ref.name for ref in candidate.artists))
-        if len(candidate.artists) > 1
+        blended_similarity(query_artist, " ".join(artist_names))
+        if len(artist_names) > 1
         else 0.0
     )
     return max(lead_sim, 0.95 * other_best, 0.95 * joined_sim)
+
+
+def _artist_similarity(query_artist: str, candidate: SongItem) -> float:
+    """Score query artist against candidate's lead artist, individual credits, and joined string."""
+    return track_artist_similarity(
+        query_artist, [ref.name for ref in candidate.artists]
+    )
 
 
 def score_match(
@@ -166,9 +179,9 @@ def score_match(
     ):
         return 0.0
 
-    clean_q_title = _strip_benign_editions(query_title)
-    clean_c_title = _strip_benign_editions(candidate.title)
-    title_sim = _blended_similarity(clean_q_title, clean_c_title)
+    clean_q_title = strip_benign_editions(query_title)
+    clean_c_title = strip_benign_editions(candidate.title)
+    title_sim = blended_similarity(clean_q_title, clean_c_title)
     artist_sim = _artist_similarity(query_artist, candidate)
     return 0.60 * title_sim + 0.40 * artist_sim
 
