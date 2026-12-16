@@ -678,14 +678,14 @@ def _render_tab3_explain(
     return lines
 
 
-def _render_tab4_config(
+def _build_tab4_rows(
     state: TuiState,
     width: int,
     box: _BoxPalette,
     *,
     ascii_only: bool,
 ) -> list[str]:
-    """Render 12-row Bridges & Config view with wrapped bridge lists."""
+    """Build full list of unwrapped/wrapped content rows for Tab 4 (Bridges & Config)."""
     inner = max(10, width - 4)
     cfg = state.config
     lw = cfg.layer_weights
@@ -716,8 +716,34 @@ def _render_tab4_config(
     all_rows.append(
         f"EXCLUDE KW ({len(cfg.exclude_keywords)}): {', '.join(cfg.exclude_keywords[:8])}"
     )
+    return all_rows
 
-    offset = max(0, min(state.scroll_offset, max(0, len(all_rows) - 12)))
+
+def _max_scroll_offset(state: TuiState, width: int, *, ascii_only: bool) -> int:
+    """Return the maximum valid vertical `scroll_offset` for the active tab."""
+    if state.active_tab == 2:
+        return max(0, len(state.bandit_arms) - 4)
+    if state.active_tab == 4:
+        w = max(24, int(width))
+        box = _ASCII_BOX if ascii_only else _UNICODE_BOX
+        all_rows = _build_tab4_rows(state, w, box, ascii_only=ascii_only)
+        return max(0, len(all_rows) - 12)
+    return 0
+
+
+def _render_tab4_config(
+    state: TuiState,
+    width: int,
+    box: _BoxPalette,
+    *,
+    ascii_only: bool,
+) -> list[str]:
+    """Render 12-row Bridges & Config view with wrapped bridge lists."""
+    inner = max(10, width - 4)
+    all_rows = _build_tab4_rows(state, width, box, ascii_only=ascii_only)
+
+    max_scroll = max(0, len(all_rows) - 12)
+    offset = max(0, min(state.scroll_offset, max_scroll))
     visible = all_rows[offset : offset + 12]
     while len(visible) < 12:
         visible.append("")
@@ -790,6 +816,8 @@ def _read_key() -> str:
         if ch in ("\x00", "\xe0"):
             ext = msvcrt.getwch()
             return {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}.get(ext, "")
+        if ch == "\x1b":
+            return "ESC"
         return ch
 
     if not sys.stdin.isatty():
@@ -839,12 +867,20 @@ def run_tui(data_dir: Path, ascii_only: bool = False) -> int:
 
     base_dir = Path(data_dir)
     use_ascii = _should_use_ascii(ascii_only)
-    console = Console(file=sys.stdout, highlight=False, no_color=use_ascii)
+    console = Console(
+        file=sys.stdout,
+        highlight=False,
+        markup=False,
+        emoji=False,
+        no_color=use_ascii,
+    )
     state = load_tui_state(base_dir)
 
     while True:
         term_cols = shutil.get_terminal_size((80, 24)).columns
         render_w = max(60, min(term_cols, 120)) if term_cols >= 60 else max(40, term_cols)
+        max_scroll = _max_scroll_offset(state, render_w, ascii_only=use_ascii)
+        state.scroll_offset = max(0, min(state.scroll_offset, max_scroll))
         frame = render_dashboard(state, width=render_w, ascii_only=use_ascii)
         _present_frame(console, frame)
 
@@ -853,7 +889,7 @@ def run_tui(data_dir: Path, ascii_only: bool = False) -> int:
             continue
         low = key.lower() if len(key) == 1 else key
 
-        if low in ("q", "\x03", "ESC"):
+        if low in ("q", "\x03", "\x1b", "ESC"):
             return 0
         if key in ("1", "2", "3", "4"):
             state.active_tab = int(key)
@@ -873,7 +909,7 @@ def run_tui(data_dir: Path, ascii_only: bool = False) -> int:
                 if pl and pl.tracks:
                     state.selected_track_idx = (state.selected_track_idx - 1) % len(pl.tracks)
             else:
-                state.scroll_offset = max(0, state.scroll_offset - 1)
+                state.scroll_offset = max(0, min(state.scroll_offset, max_scroll) - 1)
             continue
 
         if key in ("DOWN", "j"):
@@ -885,7 +921,7 @@ def run_tui(data_dir: Path, ascii_only: bool = False) -> int:
                 if pl and pl.tracks:
                     state.selected_track_idx = (state.selected_track_idx + 1) % len(pl.tracks)
             else:
-                state.scroll_offset += 1
+                state.scroll_offset = min(max_scroll, state.scroll_offset + 1)
             continue
 
         if key in ("LEFT", "h", "["):

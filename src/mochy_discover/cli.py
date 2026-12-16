@@ -241,6 +241,8 @@ def _make_console(*, ascii_only: bool) -> Any:
         file=sys.stdout,
         width=None if is_tty else 200,
         highlight=False,
+        markup=False,
+        emoji=False,
         no_color=ascii_only or not is_tty,
         soft_wrap=True,
     )

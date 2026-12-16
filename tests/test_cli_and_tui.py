@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -655,4 +656,160 @@ def test_tui_empty_scrolled_and_library_fallback_plus_cli_edge_cases(
     assert main(["--data-dir", str(tmp_path), "schedule", "install", "--time", "99:99"]) == 1
     assert main(["status", "--data-dir", str(tmp_path), "--ascii"]) == 0
     _ = capsys.readouterr()
+
+
+def test_cli_preserves_rich_markup_brackets_and_closing_tags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = AppConfig(mochy_library_path=tmp_path / "Mochy [dev]" / "Library [/].json")
+    save_config(tmp_path, cfg)
+
+    now_ms = 1_797_300_000_000
+    tr = _make_ranked(
+        "vid00000077",
+        "Song [feat. X] [remix] [/]",
+        "Artist [/bold]",
+        reason="Match [2hop] [/tag] :smile:",
+    )
+    pl = ManagedPlaylist(
+        id="mochy-discover-daily",
+        name="Discover Daily",
+        description="Mix [feat. Y] [/]",
+        cover="bl",
+        tracks=[tr],
+        generated_at_ms=now_ms,
+    )
+    with StateStore(tmp_path / "state.db") as store:
+        store.save_staged_playlists([pl], now_ms)
+
+    monkeypatch.setattr(
+        "mochy_discover.mochy_io.probe_mochy_status",
+        lambda *_a, **_kw: MochyStatus(running=False, pid=None, exe_path=None, lock_held=False),
+    )
+    monkeypatch.setattr("mochy_discover.mcp_client.MochyMcpClient.is_available", lambda _self: False)
+
+    assert main(["--data-dir", str(tmp_path), "--ascii", "explain"]) == 0
+    out_explain = capsys.readouterr().out
+    assert "Song [feat. X] [remix] [/]" in out_explain
+    assert "Artist [/bold]" in out_explain
+    assert "Match [2hop] [/tag] :smile:" in out_explain
+
+    assert main(["--data-dir", str(tmp_path), "--ascii", "status"]) == 0
+    out_status = capsys.readouterr().out
+    assert "Mix [feat. Y] [/]" in out_status
+
+    async def fake_refresh(_data_dir: Path, **_kwargs: Any) -> RefreshResult:
+        return RefreshResult(
+            playlists=[pl],
+            applied=False,
+            staged=False,
+            skipped_already_ran=False,
+            feedback_counts={},
+            message="Done [feat. Z] [/]",
+        )
+
+    monkeypatch.setattr("mochy_discover.engine.pipeline.run_refresh", fake_refresh)
+    assert main(["--data-dir", str(tmp_path), "--ascii", "refresh", "--dry-run"]) == 0
+    out_refresh = capsys.readouterr().out
+    assert "Done [feat. Z] [/]" in out_refresh
+    assert "Song [feat. X] [remix] [/]" in out_refresh
+
+
+def test_tui_esc_key_quits_on_windows_raw_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+    from mochy_discover import tui
+
+    cfg = AppConfig(mochy_library_path=tmp_path / "Mochy" / "Library.json")
+    save_config(tmp_path, cfg)
+    monkeypatch.setattr(
+        "mochy_discover.tui.probe_mochy_status",
+        lambda *_a, **_kw: MochyStatus(running=False, pid=None, exe_path=None, lock_held=False),
+    )
+    monkeypatch.setattr("mochy_discover.tui.MochyMcpClient.is_available", lambda _self: False)
+    monkeypatch.setattr("mochy_discover.tui._present_frame", lambda _c, _f: None)
+
+    # Verify _read_key handles Windows Escape ("\x1b") cleanly
+    fake_keys = iter(["\x1b", "\xe0", "H"])
+    fake_msvcrt = types.SimpleNamespace(getwch=lambda: next(fake_keys))
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr(tui.sys, "platform", "win32")
+
+    assert tui._read_key() == "ESC"
+    assert tui._read_key() == "UP"
+
+    # Verify run_tui quits on both raw "\x1b" and "ESC"
+    for esc_token in ("\x1b", "ESC"):
+        seq = iter([esc_token])
+        monkeypatch.setattr("mochy_discover.tui._read_key", lambda s=seq: next(s, "q"))
+        assert run_tui(tmp_path, ascii_only=True) == 0
+
+
+def test_tui_tab2_and_tab4_clamp_scroll_offset_so_first_k_scrolls_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = AppConfig(mochy_library_path=tmp_path / "Mochy" / "Library.json")
+    for i in range(1, 10):
+        cfg.bridge_genres[f"genre_{i:02d}"] = [f"bridge_{i:02d}_a", f"bridge_{i:02d}_b"]
+    save_config(tmp_path, cfg)
+
+    now_ms = 1_797_300_000_000
+    with StateStore(tmp_path / "state.db") as store:
+        for i in range(6):
+            store.update_arm(f"arm_{i:02d}", 3.0 + i, 2.0, now_ms)
+
+    monkeypatch.setattr(
+        "mochy_discover.tui.probe_mochy_status",
+        lambda *_a, **_kw: MochyStatus(running=False, pid=None, exe_path=None, lock_held=False),
+    )
+    monkeypatch.setattr("mochy_discover.tui.MochyMcpClient.is_available", lambda _self: False)
+    monkeypatch.setattr(
+        "mochy_discover.tui.shutil.get_terminal_size",
+        lambda *_a, **_kw: os.terminal_size((80, 24)),
+    )
+
+    # Direct render_dashboard with oversized scroll_offset stays clamped cleanly
+    from mochy_discover.tui import load_tui_state
+
+    st = load_tui_state(tmp_path)
+    st.active_tab = 2
+    st.scroll_offset = 999
+    direct_tab2 = render_dashboard(st, width=80, ascii_only=True)
+    assert "arm_05" in direct_tab2
+    assert "arm_02" in direct_tab2
+    assert "arm_01" not in direct_tab2
+
+    st.active_tab = 4
+    st.scroll_offset = 999
+    direct_tab4 = render_dashboard(st, width=80, ascii_only=True)
+    assert "EXCLUDE KW" in direct_tab4
+
+    # Tab 2: press j 6 times (max_scroll = 2), then press k ONCE -> must scroll up immediately
+    frames_tab2: list[str] = []
+    monkeypatch.setattr("mochy_discover.tui._present_frame", lambda _c, f: frames_tab2.append(f))
+    keys_tab2 = iter(["2", "j", "j", "j", "j", "j", "j", "k", "q"])
+    monkeypatch.setattr("mochy_discover.tui._read_key", lambda: next(keys_tab2, "q"))
+    assert run_tui(tmp_path, ascii_only=True) == 0
+
+    # Frame before 'k' is at bottom (arms 02..05); frame after single 'k' must show arm_01..arm_04
+    bottom_tab2 = frames_tab2[-2]
+    after_k_tab2 = frames_tab2[-1]
+    assert "arm_05" in bottom_tab2
+    assert "arm_01" not in bottom_tab2
+    assert "arm_01" in after_k_tab2
+    assert "arm_05" not in after_k_tab2
+
+    # Tab 4: press DOWN 25 times past bottom, then press UP ONCE -> EXCLUDE KW must scroll off immediately
+    frames_tab4: list[str] = []
+    monkeypatch.setattr("mochy_discover.tui._present_frame", lambda _c, f: frames_tab4.append(f))
+    keys_tab4 = iter(["4", *(["DOWN"] * 25), "UP", "q"])
+    monkeypatch.setattr("mochy_discover.tui._read_key", lambda: next(keys_tab4, "q"))
+    assert run_tui(tmp_path, ascii_only=True) == 0
+
+    bottom_tab4 = frames_tab4[-2]
+    after_up_tab4 = frames_tab4[-1]
+    assert "EXCLUDE KW" in bottom_tab4
+    assert "EXCLUDE KW" not in after_up_tab4
+
 
