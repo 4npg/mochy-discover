@@ -1429,3 +1429,268 @@ async def test_innertube_retries_429_5xx_and_fast_fails_4xx(
             assert no_art_songs[0].album == AlbumRef(name="OST Album", id="MPREb_ost1")
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_innertube_playlist_songs_handles_null_section_list_renderer(
+    tmp_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/sw.js_data":
+            return httpx.Response(404)
+        return httpx.Response(
+            200,
+            json={
+                "contents": {
+                    "singleColumnBrowseResultsRenderer": {
+                        "tabs": [
+                            {
+                                "tabRenderer": {
+                                    "content": {
+                                        "sectionListRenderer": None,
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            },
+        )
+
+    store = StateStore(tmp_path / "state.db")
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = InnerTubeClient(store, http=http, visitor_data="CgtNullSec")
+            songs = await client.playlist_songs("PLnullsec", limit=10)
+            assert songs == []
+            count = store._conn.execute("SELECT COUNT(*) FROM api_cache").fetchone()[0]
+            assert count == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_innertube_does_not_cache_missing_container_200_responses(
+    tmp_path: Path,
+) -> None:
+    calls: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/sw.js_data":
+            return httpx.Response(404)
+        body = json.loads(request.content.decode("utf-8"))
+        endpoint = request.url.path.rsplit("/", 1)[-1]
+        key = f"{endpoint}:{body.get('params', '')}:{body.get('browseId', '')}:{body.get('videoId', '')}"
+        calls[key] = calls.get(key, 0) + 1
+        attempt = calls[key]
+
+        # First call returns HTTP 200 with missing expected container ({} / {"contents": {}})
+        if attempt == 1:
+            return httpx.Response(200, json={} if endpoint == "search" else {"contents": {}})
+
+        if endpoint == "search" and body.get("params") == "EgWKAQIIAWoKEAkQBRAKEAMQBA==":
+            return httpx.Response(
+                200,
+                json={
+                    "contents": {
+                        "tabbedSearchResultsRenderer": {
+                            "tabs": [
+                                {
+                                    "tabRenderer": {
+                                        "content": {
+                                            "sectionListRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "musicShelfRenderer": {
+                                                            "contents": [
+                                                                _song_list_renderer(
+                                                                    video_id="RecSong0001",
+                                                                    title="Recovered",
+                                                                    artists=[("Artist", "UCart1")],
+                                                                    album=None,
+                                                                    duration_text="3:10",
+                                                                )
+                                                            ]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        if endpoint == "search":
+            return httpx.Response(
+                200,
+                json={
+                    "contents": {
+                        "tabbedSearchResultsRenderer": {
+                            "tabs": [
+                                {
+                                    "tabRenderer": {
+                                        "content": {
+                                            "sectionListRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "musicShelfRenderer": {
+                                                            "contents": [
+                                                                {
+                                                                    "musicResponsiveListItemRenderer": {
+                                                                        "flexColumns": [
+                                                                            _flex_col([{"text": "Recovered PL"}]),
+                                                                            _flex_col([{"text": "Playlist"}, {"text": " • "}, {"text": "Curator"}]),
+                                                                        ],
+                                                                        "navigationEndpoint": {
+                                                                            "browseEndpoint": {
+                                                                                "browseId": "VLPLrec1",
+                                                                                "browseEndpointContextSupportedConfigs": {
+                                                                                    "browseEndpointContextMusicConfig": {
+                                                                                        "pageType": "MUSIC_PAGE_TYPE_PLAYLIST"
+                                                                                    }
+                                                                                },
+                                                                            }
+                                                                        },
+                                                                    }
+                                                                }
+                                                            ]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        if endpoint == "browse" and str(body.get("browseId") or "").startswith("VL"):
+            return httpx.Response(
+                200,
+                json={
+                    "contents": {
+                        "twoColumnBrowseResultsRenderer": {
+                            "secondaryContents": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicPlaylistShelfRenderer": {
+                                                "contents": [
+                                                    _song_list_renderer(
+                                                        video_id="PlRec00001",
+                                                        title="PL Track",
+                                                        artists=[("Artist", "UCart1")],
+                                                        album=None,
+                                                        duration_text="3:00",
+                                                    )
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        if endpoint == "next":
+            return httpx.Response(
+                200,
+                json={
+                    "contents": {
+                        "singleColumnMusicWatchNextResultsRenderer": {
+                            "tabbedRenderer": {
+                                "watchNextTabbedResultsRenderer": {
+                                    "tabs": [
+                                        {
+                                            "tabRenderer": {
+                                                "content": {
+                                                    "musicQueueRenderer": {
+                                                        "content": {
+                                                            "playlistPanelRenderer": {
+                                                                "contents": [
+                                                                    {
+                                                                        "playlistPanelVideoRenderer": {
+                                                                            "videoId": "NextRec0001",
+                                                                            "title": {"runs": [{"text": "Next Track"}]},
+                                                                            "longBylineText": {"runs": [_artist_run("Artist", "UCart1")]},
+                                                                        }
+                                                                    }
+                                                                ]
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {"tabRenderer": {"title": "Lyrics"}},
+                                        {
+                                            "tabRenderer": {
+                                                "title": "Related",
+                                                "endpoint": {"browseEndpoint": {"browseId": "MPTRt_rec1"}},
+                                            }
+                                        },
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        if endpoint == "browse":
+            return httpx.Response(
+                200,
+                json={
+                    "contents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "musicShelfRenderer": {
+                                        "contents": [
+                                            _song_list_renderer(
+                                                video_id="RelRec0001",
+                                                title="Rel Track",
+                                                artists=[("Artist", "UCart1")],
+                                                album=None,
+                                                duration_text="3:05",
+                                            )
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    store = StateStore(tmp_path / "state.db")
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = InnerTubeClient(store, http=http, visitor_data="CgtNoPoison")
+
+            assert await client.search_songs("poison song") == []
+            assert await client.search_playlists("poison pl") == []
+            assert await client.playlist_songs("PLrec1") == []
+            assert await client.watch_next("NextRec0001") == ([], None)
+            assert await client.related_songs("MPTRt_rec1") == []
+
+            # None of the missing-container 200 responses may poison api_cache
+            assert store._conn.execute("SELECT COUNT(*) FROM api_cache").fetchone()[0] == 0
+
+            # Subsequent valid responses succeed cleanly
+            assert [s.id for s in await client.search_songs("poison song")] == ["RecSong0001"]
+            assert [p["id"] for p in await client.search_playlists("poison pl")] == ["PLrec1"]
+            assert [s.id for s in await client.playlist_songs("PLrec1")] == ["PlRec00001"]
+            next_songs, next_rel = await client.watch_next("NextRec0001")
+            assert [s.id for s in next_songs] == ["NextRec0001"]
+            assert next_rel == "MPTRt_rec1"
+            assert [s.id for s in await client.related_songs("MPTRt_rec1")] == ["RelRec0001"]
+            assert store._conn.execute("SELECT COUNT(*) FROM api_cache").fetchone()[0] == 5
+    finally:
+        store.close()

@@ -13,7 +13,7 @@ from mochy_discover.clients.innertube import InnerTubeClient
 from mochy_discover.config import DEFAULT_BRIDGE_GENRES, AppConfig
 from mochy_discover.db import StateStore
 from mochy_discover.engine.bandit import sample_arm
-from mochy_discover.engine.matcher import canonical_track_key, resolve_to_ytm
+from mochy_discover.engine.matcher import canonical_track_key, is_junk_track, resolve_to_ytm
 from mochy_discover.engine.taste import (
     TasteProfile,
     detect_script_language,
@@ -150,6 +150,7 @@ def _deezer_track_to_candidate(
     fallback_artist: str = "",
     album_name: str | None = None,
     release_date: str | None = None,
+    seed_song_title: str | None = None,
 ) -> CandidateTrack | None:
     if not isinstance(raw, dict):
         return None
@@ -228,6 +229,7 @@ def _deezer_track_to_candidate(
         release_year=rel_year,
         release_date=rel_date_str,
         cluster_id=cluster_id,
+        seed_song_title=seed_song_title,
     )
 
 
@@ -241,6 +243,7 @@ def _ytm_song_to_candidate(
     blocked: set[str],
     album_name: str | None = None,
     release_year: int | None = None,
+    seed_song_title: str | None = None,
 ) -> CandidateTrack | None:
     if not song.id or not song.title:
         return None
@@ -262,6 +265,7 @@ def _ytm_song_to_candidate(
         song_item=song,
         release_year=release_year,
         cluster_id=cluster_id,
+        seed_song_title=seed_song_title,
     )
 
 
@@ -436,6 +440,13 @@ async def _retrieve_cluster_candidates(
     run_bridge = float(cfg.layer_weights.get("bridge", 0.0)) > 0.0
     run_fresh = float(cfg.layer_weights.get("fresh", 0.0)) > 0.0
 
+    # Build canonical heard/skipped keys once so fresh-release filtering skips already-known tracks.
+    excluded_fresh_keys: set[str] = set()
+    for sid, lib_song in library.songs.items():
+        if sid in taste.heard_song_ids or sid in taste.hard_skip_song_ids:
+            lead = lib_song.item.artists[0].name if lib_song.item.artists else ""
+            excluded_fresh_keys.add(canonical_track_key(lib_song.item.title, lead))
+
     # Track discovered 1-hop artists & YTM albums to reuse in Layer C without duplicate API calls.
     dz_artist_seeds: dict[int, str] = {}
     dz_1hop_artists: dict[int, str] = {}
@@ -564,6 +575,8 @@ async def _retrieve_cluster_candidates(
             return
         radio_songs, related_bid = await _safe_call(innertube.watch_next(song_id), ([], None))
         seed_label = _song_seed_label(song_id, cluster, library)
+        lib_song = library.songs.get(song_id)
+        seed_song_title = lib_song.item.title if lib_song is not None else None
         arm_id = f"{cluster.id}:2hop_ytm"
         for s in _prioritize_unheard(radio_songs, taste.heard_song_ids, taste.hard_skip_song_ids):
             if s.id == song_id:
@@ -575,6 +588,7 @@ async def _retrieve_cluster_candidates(
                 seed_label=seed_label,
                 cluster_id=cluster.id,
                 blocked=blocked,
+                seed_song_title=seed_song_title,
             )
             if cand is not None:
                 candidates.append(cand)
@@ -591,6 +605,7 @@ async def _retrieve_cluster_candidates(
                     seed_label=seed_label,
                     cluster_id=cluster.id,
                     blocked=blocked,
+                    seed_song_title=seed_song_title,
                 )
                 if cand is not None:
                     candidates.append(cand)
@@ -800,11 +815,21 @@ async def _retrieve_cluster_candidates(
                         album_name=alb_title,
                         release_date=rel_date,
                     )
-                    if cand is not None:
-                        candidates.append(cand)
-                        picked += 1
-                        if picked >= 2:
-                            break
+                    if cand is None:
+                        continue
+                    if canonical_track_key(cand.title, cand.artist) in excluded_fresh_keys:
+                        continue
+                    if is_junk_track(
+                        cand.title,
+                        None,
+                        cfg.exclude_keywords,
+                        seed_title=cand.seed_song_title,
+                    ):
+                        continue
+                    candidates.append(cand)
+                    picked += 1
+                    if picked >= 2:
+                        break
 
         async def _ytm_fresh_for_album(artist_name: str, alb: dict[str, Any]) -> None:
             pl_id = alb.get("playlist_id")
@@ -813,6 +838,8 @@ async def _retrieve_cluster_candidates(
             songs = await _safe_call(innertube.playlist_songs(str(pl_id), limit=5), [])
             picked = 0
             for s in songs:
+                if s.id in taste.heard_song_ids or s.id in taste.hard_skip_song_ids:
+                    continue
                 cand = _ytm_song_to_candidate(
                     s,
                     layer="fresh",
@@ -823,19 +850,32 @@ async def _retrieve_cluster_candidates(
                     album_name=str(alb.get("title") or "").strip() or None,
                     release_year=alb.get("year"),
                 )
-                if cand is not None:
-                    candidates.append(cand)
-                    picked += 1
-                    if picked >= 2:
-                        break
+                if cand is None:
+                    continue
+                if canonical_track_key(cand.title, cand.artist) in excluded_fresh_keys:
+                    continue
+                if is_junk_track(
+                    s.title,
+                    s.music_video_type,
+                    cfg.exclude_keywords,
+                    seed_title=cand.seed_song_title,
+                ):
+                    continue
+                candidates.append(cand)
+                picked += 1
+                if picked >= 2:
+                    break
 
         dz_fresh_targets: dict[int, str] = dict(dz_artist_seeds)
         for rid, rname in list(dz_1hop_artists.items())[:MAX_SEEDS_PER_CLUSTER]:
             dz_fresh_targets.setdefault(rid, rname)
 
-        fresh_ytm_tasks = []
+        max_ytm_fresh = MAX_SEEDS_PER_CLUSTER * MAX_FRESH_ALBUMS_PER_ARTIST * 2
+        fresh_ytm_targets: list[tuple[str, dict[str, Any]]] = []
         seen_ytm_albs: set[str] = set()
         for artist_name, alb in ytm_artist_albums:
+            if len(fresh_ytm_targets) >= max_ytm_fresh:
+                break
             if normalize_artist_name(artist_name) in blocked:
                 continue
             bid = str(alb.get("browse_id") or "")
@@ -845,11 +885,11 @@ async def _retrieve_cluster_candidates(
             if _is_fresh_release(None, alb.get("year"), now_date):
                 if bid:
                     seen_ytm_albs.add(bid)
-                fresh_ytm_tasks.append(_ytm_fresh_for_album(artist_name, alb))
+                fresh_ytm_targets.append((artist_name, alb))
 
         await asyncio.gather(
             *[_dz_fresh_for_artist(did, aname) for did, aname in dz_fresh_targets.items()],
-            *fresh_ytm_tasks[: MAX_SEEDS_PER_CLUSTER * MAX_FRESH_ALBUMS_PER_ARTIST * 2],
+            *[_ytm_fresh_for_album(aname, alb) for aname, alb in fresh_ytm_targets[:max_ytm_fresh]],
         )
 
     return candidates
@@ -957,6 +997,7 @@ async def retrieve_radio_candidates(
                 seed_label=seed_label,
                 cluster_id=cluster_id,
                 blocked=blocked,
+                seed_song_title=seed_song.title,
             )
             if cand is not None:
                 candidates.append(cand)
@@ -972,6 +1013,7 @@ async def retrieve_radio_candidates(
                     seed_label=seed_label,
                     cluster_id=cluster_id,
                     blocked=blocked,
+                    seed_song_title=seed_song.title,
                 )
                 if cand is not None:
                     candidates.append(cand)

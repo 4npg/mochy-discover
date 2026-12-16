@@ -356,3 +356,105 @@ def test_bandit_feedback_persistence_is_atomic_on_db_error(tmp_path: Path) -> No
     assert store.get_arm("arm_atom_2") == (2.0, 3.0)
 
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_junk_filter_uses_seed_song_title_not_artist_or_bridge_seed_label(
+    tmp_path: Path,
+) -> None:
+    from mochy_discover.engine.ranker import rank_candidates
+    from mochy_discover.engine.taste import TasteProfile
+    from mochy_discover.models import TasteCluster
+
+    store = StateStore(tmp_path / "state.db")
+    cfg = AppConfig()
+    now_ms = 1_797_300_000_000
+
+    try:
+        # Artist/bridge seed_label containing "Cover" or "Remix" must NOT exempt junk tracks
+        artist_cover_cand = CandidateTrack(
+            source="ytm",
+            layer="same_eco",
+            arm_id="cluster_1:2hop_ytm",
+            seed_label="Cover Band",
+            title="Track (Cover)",
+            artist="Some Artist",
+            song_item=_make_song("vid_cov_01", "Track (Cover)", "Some Artist"),
+            cluster_id="cluster_1",
+        )
+        bridge_remix_cand = CandidateTrack(
+            source="deezer",
+            layer="bridge",
+            arm_id="cluster_1:bridge:remix",
+            seed_label="Remix",
+            title="Track Two",
+            artist="Some Artist",
+            duration_secs=210,
+            deezer_track_id=99001,
+            cluster_id="cluster_1",
+        )
+        # Song seed whose own song title contains "Remix" exempts "remix" only
+        song_seed_remix_cand = CandidateTrack(
+            source="ytm",
+            layer="same_eco",
+            arm_id="cluster_1:2hop_ytm",
+            seed_label="Original (Remix) — DJ",
+            seed_song_title="Original (Remix)",
+            title="Another (Remix)",
+            artist="DJ",
+            song_item=_make_song("vid_rmx_02", "Another (Remix)", "DJ"),
+            cluster_id="cluster_1",
+        )
+        song_seed_other_junk_cand = CandidateTrack(
+            source="ytm",
+            layer="same_eco",
+            arm_id="cluster_1:2hop_ytm",
+            seed_label="Original (Remix) — DJ",
+            seed_song_title="Original (Remix)",
+            title="Another (Sped Up)",
+            artist="DJ",
+            song_item=_make_song("vid_spd_03", "Another (Sped Up)", "DJ"),
+            cluster_id="cluster_1",
+        )
+
+        ytm = _FakeInnerTube(
+            responses=[[_make_song("vid_rmx_04", "Track Two (Remix)", "Some Artist", duration=210)]]
+        )
+        assert await resolve_to_ytm(artist_cover_cand, ytm, store, cfg, now_ms) is None
+        assert await resolve_to_ytm(bridge_remix_cand, ytm, store, cfg, now_ms) is None
+        assert await resolve_to_ytm(song_seed_remix_cand, ytm, store, cfg, now_ms) is not None
+        assert await resolve_to_ytm(song_seed_other_junk_cand, ytm, store, cfg, now_ms) is None
+
+        taste = TasteProfile(
+            song_scores={},
+            artist_scores={"dj": 2.0},
+            artist_penalties={},
+            heard_song_ids=set(),
+            hard_skip_song_ids=set(),
+            hard_ban_artists=set(),
+            clusters=[
+                TasteCluster(
+                    id="cluster_1",
+                    name="Mix",
+                    language="en",
+                    primary_genre="intl",
+                    bridge_genres=["indie pop"],
+                    weight=1.0,
+                    artist_names=["DJ"],
+                    artist_ids=[],
+                    top_song_ids=[],
+                )
+            ],
+            top_artist_names={"dj"},
+        )
+        ranked = rank_candidates(
+            [artist_cover_cand, song_seed_remix_cand, song_seed_other_junk_cand],
+            taste,
+            store,
+            cfg,
+            now_ms,
+            random.Random(1),
+        )
+        assert [r.song.id for r in ranked] == ["vid_rmx_02"]
+    finally:
+        store.close()

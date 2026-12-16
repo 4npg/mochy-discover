@@ -7,7 +7,12 @@ import random
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from mochy_discover.config import DEFAULT_EXCLUDE_KEYWORDS, MANAGED_PLAYLIST_IDS, AppConfig
+from mochy_discover.config import (
+    DEFAULT_EXCLUDE_KEYWORDS,
+    DEFAULT_LAYER_WEIGHTS,
+    MANAGED_PLAYLIST_IDS,
+    AppConfig,
+)
 from mochy_discover.db import StateStore
 from mochy_discover.engine.bandit import sample_arm
 from mochy_discover.engine.matcher import canonical_track_key, is_junk_track, normalize_text
@@ -261,7 +266,7 @@ def rank_candidates(
             song.title,
             song.music_video_type,
             cfg.exclude_keywords,
-            seed_title=cand.seed_label,
+            seed_title=cand.seed_song_title,
         ):
             continue
         if song.id in taste.hard_skip_song_ids or song.id in recent_ids:
@@ -697,8 +702,30 @@ def _build_discover_daily(
 
     quotas = _allocate_cluster_quotas(active_clusters, max_unique_per_cluster, target_size)
 
-    target_bridge = round(target_size * 0.30)
-    target_fresh = round(target_size * 0.12)
+    def _pos_weight(key: str) -> float:
+        raw = float(cfg.layer_weights.get(key, 0.0))
+        return raw if math.isfinite(raw) and raw > 0.0 else 0.0
+
+    same_w = _pos_weight("same_eco")
+    bridge_w = _pos_weight("bridge")
+    fresh_w = _pos_weight("fresh")
+    total_w = same_w + bridge_w + fresh_w
+    if total_w <= 0.0:
+        same_w = float(DEFAULT_LAYER_WEIGHTS["same_eco"])
+        bridge_w = float(DEFAULT_LAYER_WEIGHTS["bridge"])
+        fresh_w = float(DEFAULT_LAYER_WEIGHTS["fresh"])
+        total_w = same_w + bridge_w + fresh_w
+
+    target_bridge = (
+        min(target_size, round(target_size * (bridge_w / total_w)))
+        if bridge_w > 0.0
+        else 0
+    )
+    target_fresh = (
+        min(target_size - target_bridge, int(target_size * (fresh_w / total_w) + 0.5))
+        if fresh_w > 0.0
+        else 0
+    )
     picked: list[RankedTrack] = []
     cluster_picked_counts: dict[str, int] = {c.id: 0 for c in active_clusters}
     layer_counts: dict[str, int] = {"bridge": 0, "fresh": 0, "same_eco": 0}
@@ -729,7 +756,7 @@ def _build_discover_daily(
                     choice = _pick_from_pool(pool, ("bridge",))
                 if choice is None and layer_counts["fresh"] < target_fresh:
                     choice = _pick_from_pool(pool, ("fresh",))
-                if choice is None:
+                if choice is None and same_w > 0.0:
                     choice = _pick_from_pool(pool, ("same_eco",))
                 if choice is None:
                     choice = _pick_from_pool(pool, None)
@@ -747,6 +774,8 @@ def _build_discover_daily(
             choice = _pick_from_pool(unheard_ranked, ("bridge",))
         if choice is None and layer_counts["fresh"] < target_fresh:
             choice = _pick_from_pool(unheard_ranked, ("fresh",))
+        if choice is None and same_w > 0.0:
+            choice = _pick_from_pool(unheard_ranked, ("same_eco",))
         if choice is None:
             choice = _pick_from_pool(unheard_ranked, None)
         if choice is None:

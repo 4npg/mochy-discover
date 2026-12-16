@@ -228,6 +228,7 @@ class CandidateTrack:
     release_year: int | None = None
     release_date: str | None = None
     cluster_id: str | None = None
+    seed_song_title: str | None = None
 
 
 @dataclass(slots=True)

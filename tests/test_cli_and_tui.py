@@ -813,3 +813,39 @@ def test_tui_tab2_and_tab4_clamp_scroll_offset_so_first_k_scrolls_up(
     assert "EXCLUDE KW" not in after_up_tab4
 
 
+def test_cli_refresh_if_due_apply_restart_exits_zero_when_skipped_same_day(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_skipped_refresh(_data_dir: Path, **_kwargs: Any) -> RefreshResult:
+        return RefreshResult(
+            playlists=[],
+            applied=False,
+            staged=False,
+            skipped_already_ran=True,
+            feedback_counts={},
+            message="Already refreshed today (2026-12-16); skipping.",
+        )
+
+    monkeypatch.setattr("mochy_discover.engine.pipeline.run_refresh", fake_skipped_refresh)
+    rc = main(["--data-dir", str(tmp_path), "refresh", "--if-due", "--apply-restart"])
+    assert rc == 0
+    _ = capsys.readouterr()
+
+    # Non-skipped unapplied refresh with --apply-restart still returns 1
+    async def fake_unapplied_refresh(_data_dir: Path, **_kwargs: Any) -> RefreshResult:
+        return RefreshResult(
+            playlists=[],
+            applied=False,
+            staged=True,
+            skipped_already_ran=False,
+            feedback_counts={},
+            message="Staged playlists for later apply.",
+        )
+
+    monkeypatch.setattr("mochy_discover.engine.pipeline.run_refresh", fake_unapplied_refresh)
+    rc_fail = main(["--data-dir", str(tmp_path), "refresh", "--if-due", "--apply-restart"])
+    assert rc_fail == 1
+    _ = capsys.readouterr()
+
+
+

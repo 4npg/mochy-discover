@@ -209,7 +209,7 @@ async def resolve_to_ytm(
             candidate.song_item.title,
             candidate.song_item.music_video_type,
             cfg.exclude_keywords,
-            seed_title=candidate.seed_label,
+            seed_title=candidate.seed_song_title,
         ):
             return None
         return candidate.song_item
@@ -224,7 +224,7 @@ async def resolve_to_ytm(
             cached_song.title,
             cached_song.music_video_type,
             cfg.exclude_keywords,
-            seed_title=candidate.seed_label,
+            seed_title=candidate.seed_song_title,
         ):
             cached_score = score_match(
                 candidate.title,
@@ -249,7 +249,7 @@ async def resolve_to_ytm(
             song.title,
             song.music_video_type,
             cfg.exclude_keywords,
-            seed_title=candidate.seed_label,
+            seed_title=candidate.seed_song_title,
         ):
             continue
         score = score_match(

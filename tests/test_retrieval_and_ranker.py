@@ -1334,6 +1334,13 @@ async def test_retrieve_candidates_3_layers_deep_cuts_bridge_bandit_and_fresh_18
     assert ("dz_ytm_fr45", "fresh") in by_vid
     assert "Stale LP" not in {c.album for c in candidates if c.album}
 
+    # seed_song_title is populated only on song-seed expansions, never artist/bridge/fresh seeds
+    assert by_vid[("ytm_rd_0001", "same_eco")].seed_song_title == "Tình Yêu Vĩ Mô"
+    assert by_vid[("ytm_rel_001", "same_eco")].seed_song_title == "Tình Yêu Vĩ Mô"
+    assert by_vid[("ytm_sim_001", "same_eco")].seed_song_title is None
+    assert by_vid[("dz_ytm_fr45", "fresh")].seed_song_title is None
+    assert by_vid[("brg_pl_0001", "bridge")].seed_song_title is None
+
 
 @pytest.mark.asyncio
 async def test_retrieval_degrades_gracefully_when_deezer_is_down(tmp_path: Path) -> None:
@@ -1627,3 +1634,273 @@ async def test_retrieval_degrades_gracefully_when_innertube_is_down(tmp_path: Pa
         store.close()
 
     assert cands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+async def test_retrieve_candidates_caps_ytm_fresh_albums_without_unawaited_coroutine_warning(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_797_300_000_000
+    now_year = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).year
+    taste = _sample_taste(
+        clusters=[
+            TasteCluster(
+                id="cluster_1",
+                name="V-Pop",
+                language="vi",
+                primary_genre="v-pop",
+                bridge_genres=[],
+                weight=1.0,
+                artist_names=["Wren Evans"],
+                artist_ids=["UCwren"],
+                top_song_ids=[],
+            )
+        ]
+    )
+    library = LibraryData(raw={}, songs={}, events=[], skips=[], playlists=[])
+    cfg = AppConfig(layer_weights={"same_eco": 0.0, "bridge": 0.0, "fresh": 1.0})
+
+    # Return 16 distinct fresh albums (> 12 cap) on the artist page
+    many_albums = [
+        (f"MPREb_alb_{i:02d}", f"OLAK5uy_alb_{i:02d}", f"Fresh Album {i:02d}", now_year)
+        for i in range(16)
+    ]
+    fetched_playlists: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.deezer.com":
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/sw.js_data":
+            return httpx.Response(404)
+        endpoint = request.url.path.rsplit("/", 1)[-1]
+        body = json.loads(request.content.decode("utf-8"))
+        if endpoint == "browse":
+            bid = str(body.get("browseId") or "")
+            if bid == "UCwren":
+                return httpx.Response(
+                    200,
+                    json=_ytm_browse_songs_and_similar_payload(
+                        "Wren Evans",
+                        [],
+                        [],
+                        albums=many_albums,
+                    ),
+                )
+            if bid.startswith("VLOLAK5uy_alb_"):
+                fetched_playlists.append(bid)
+                idx = bid.rsplit("_", 1)[-1]
+                return httpx.Response(
+                    200,
+                    json=_ytm_playlist_browse_payload(
+                        [(f"ytm_cap_fr_{idx}", f"Fresh Track {idx}", "Wren Evans", "3:15")]
+                    ),
+                )
+        return httpx.Response(200, json={"contents": {}})
+
+    store = StateStore(tmp_path / "state.db")
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            deezer = DeezerClient(store, http=http, rps=100.0, retry_base_delay=0.0)
+            innertube = InnerTubeClient(store, http=http, max_concurrency=4, visitor_data="CgtCap")
+            cands = await retrieve_candidates(
+                taste, library, cfg, deezer, innertube, store, now_ms, random.Random(1)
+            )
+    finally:
+        store.close()
+
+    assert len(fetched_playlists) == 12
+    assert len(cands) == 12
+
+
+@pytest.mark.asyncio
+async def test_retrieve_candidates_fresh_album_skips_heard_skipped_and_junk_tracks(
+    tmp_path: Path,
+) -> None:
+    now_ms = 1_797_300_000_000
+    now_date = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).date()
+    fresh_date = (now_date - timedelta(days=10)).isoformat()
+
+    heard_dz_song = _make_lib_song("lib_heard_dz", "Heard Fresh Track", "Wren Evans", artist_id="UCwren")
+    heard_ytm_song = _make_lib_song("ytm_fr_heard", "YTM Heard Track", "Wren Evans", artist_id="UCwren")
+    skip_ytm_song = _make_lib_song("ytm_fr_skip", "YTM Skipped Track", "Wren Evans", artist_id="UCwren")
+
+    taste = _sample_taste(
+        clusters=[
+            TasteCluster(
+                id="cluster_1",
+                name="V-Pop",
+                language="vi",
+                primary_genre="v-pop",
+                bridge_genres=[],
+                weight=1.0,
+                artist_names=["Wren Evans"],
+                artist_ids=["UCwren"],
+                top_song_ids=[],
+            )
+        ],
+        heard_song_ids={"lib_heard_dz", "ytm_fr_heard"},
+        hard_skip_song_ids={"ytm_fr_skip"},
+    )
+    library = LibraryData(
+        raw={},
+        songs={
+            "lib_heard_dz": heard_dz_song,
+            "ytm_fr_heard": heard_ytm_song,
+            "ytm_fr_skip": skip_ytm_song,
+        },
+        events=[],
+        skips=[],
+        playlists=[],
+    )
+    cfg = AppConfig(layer_weights={"same_eco": 0.0, "bridge": 0.0, "fresh": 1.0})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.deezer.com":
+            p = request.url.path
+            if p == "/search/artist":
+                return httpx.Response(200, json={"data": [{"id": 100, "name": "Wren Evans"}]})
+            if p == "/artist/100/albums":
+                return httpx.Response(
+                    200,
+                    json={"data": [{"id": 5001, "title": "Fresh LP", "release_date": fresh_date}]},
+                )
+            if p == "/album/5001":
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": 5001,
+                        "title": "Fresh LP",
+                        "release_date": fresh_date,
+                        "tracks": {
+                            "data": [
+                                {"id": 9101, "title": "Heard Fresh Track", "duration": 200, "artist": {"name": "Wren Evans"}},
+                                {"id": 9102, "title": "Fresh Junk (Remix)", "duration": 200, "artist": {"name": "Wren Evans"}},
+                                {"id": 9103, "title": "Fresh Pick Three", "duration": 200, "artist": {"name": "Wren Evans"}},
+                                {"id": 9104, "title": "Fresh Pick Four", "duration": 200, "artist": {"name": "Wren Evans"}},
+                            ]
+                        },
+                    },
+                )
+            if p.startswith("/track/"):
+                tid = int(p.split("/")[2])
+                return httpx.Response(200, json={"id": tid, "bpm": 110.0, "rank": 300_000, "release_date": fresh_date})
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/sw.js_data":
+            return httpx.Response(404)
+        endpoint = request.url.path.rsplit("/", 1)[-1]
+        body = json.loads(request.content.decode("utf-8"))
+        if endpoint == "browse":
+            bid = str(body.get("browseId") or "")
+            if bid == "UCwren":
+                return httpx.Response(
+                    200,
+                    json=_ytm_browse_songs_and_similar_payload(
+                        "Wren Evans",
+                        [],
+                        [],
+                        albums=[("MPREb_fr_ytm", "OLAK5uy_fr_ytm", "YTM Fresh EP", now_date.year)],
+                    ),
+                )
+            if bid == "VLOLAK5uy_fr_ytm":
+                return httpx.Response(
+                    200,
+                    json=_ytm_playlist_browse_payload(
+                        [
+                            ("ytm_fr_heard", "YTM Heard Track", "Wren Evans", "3:15"),
+                            ("ytm_fr_skip", "YTM Skipped Track", "Wren Evans", "3:15"),
+                            ("ytm_fr_junk", "YTM Junk (Sped Up)", "Wren Evans", "2:30"),
+                            ("ytm_fr_pick3", "YTM Fresh Pick Three", "Wren Evans", "3:20"),
+                            ("ytm_fr_pick4", "YTM Fresh Pick Four", "Wren Evans", "3:25"),
+                        ]
+                    ),
+                )
+        if endpoint == "search":
+            q = str(body.get("query") or "")
+            if "Fresh Pick Three" in q:
+                return httpx.Response(200, json=_ytm_search_songs_payload([("dz_fr_pick3", "Fresh Pick Three", "Wren Evans", "3:20")]))
+            if "Fresh Pick Four" in q:
+                return httpx.Response(200, json=_ytm_search_songs_payload([("dz_fr_pick4", "Fresh Pick Four", "Wren Evans", "3:20")]))
+            return httpx.Response(200, json=_ytm_search_songs_payload([]))
+        return httpx.Response(200, json={"contents": {}})
+
+    store = StateStore(tmp_path / "state.db")
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            deezer = DeezerClient(store, http=http, rps=100.0, retry_base_delay=0.0)
+            innertube = InnerTubeClient(store, http=http, max_concurrency=4, visitor_data="CgtFr")
+            cands = await retrieve_candidates(
+                taste, library, cfg, deezer, innertube, store, now_ms, random.Random(3)
+            )
+    finally:
+        store.close()
+
+    vids = {c.video_id for c in cands}
+    assert {"dz_fr_pick3", "dz_fr_pick4", "ytm_fr_pick3", "ytm_fr_pick4"} <= vids
+    assert not (vids & {"ytm_fr_heard", "ytm_fr_skip", "ytm_fr_junk"})
+
+
+def test_assemble_daily_playlists_respects_custom_layer_weights() -> None:
+    now_ms = 1_797_300_000_000
+    cluster = TasteCluster(
+        id="cluster_1",
+        name="V-Pop",
+        language="vi",
+        primary_genre="v-pop",
+        bridge_genres=["v-ballad"],
+        weight=1.0,
+        artist_names=["Seed"],
+        artist_ids=[],
+        top_song_ids=[],
+    )
+    taste = _sample_taste(clusters=[cluster], heard_song_ids=set())
+    lib = LibraryData(raw={}, songs={}, events=[], skips=[], playlists=[])
+
+    ranked: list[RankedTrack] = []
+    for layer in ("same_eco", "bridge", "fresh"):
+        for i in range(20):
+            ranked.append(
+                RankedTrack(
+                    song=_make_song(f"{layer}_{i:02d}", f"{layer} {i}", f"Artist {layer} {i}"),
+                    score=0.90 - i * 0.01,
+                    arm_id=f"cluster_1:{layer}",
+                    layer=layer,
+                    cluster_id="cluster_1",
+                    reason=layer,
+                    bpm=100.0 + i,
+                    is_familiar=False,
+                )
+            )
+
+    # Boosted fresh (0.40) and reduced bridge (0.20) on playlist_size=20 -> bridge=4, fresh=8, same_eco=8
+    cfg_boost = AppConfig(
+        playlist_size=20,
+        max_daily_mixes=1,
+        layer_weights={"same_eco": 0.40, "bridge": 0.20, "fresh": 0.40},
+    )
+    daily_boost = assemble_daily_playlists(ranked, taste, lib, cfg_boost, now_ms, random.Random(1))[0]
+    assert sum(1 for t in daily_boost.tracks if t.layer == "bridge") == 4
+    assert sum(1 for t in daily_boost.tracks if t.layer == "fresh") == 8
+    assert sum(1 for t in daily_boost.tracks if t.layer == "same_eco") == 8
+
+    # bridge=0.0 -> 0 bridge tracks
+    cfg_no_bridge = AppConfig(
+        playlist_size=10,
+        max_daily_mixes=1,
+        layer_weights={"same_eco": 0.70, "bridge": 0.0, "fresh": 0.30},
+    )
+    daily_no_bridge = assemble_daily_playlists(ranked, taste, lib, cfg_no_bridge, now_ms, random.Random(1))[0]
+    assert sum(1 for t in daily_no_bridge.tracks if t.layer == "bridge") == 0
+    assert sum(1 for t in daily_no_bridge.tracks if t.layer == "fresh") == 3
+    assert sum(1 for t in daily_no_bridge.tracks if t.layer == "same_eco") == 7
+
+    # All zero weights fall back to DEFAULT_LAYER_WEIGHTS (0.60/0.30/0.10 -> 25*0.30=8 bridge, int(25*0.10+0.5)=3 fresh)
+    cfg_zero = AppConfig(
+        playlist_size=25,
+        max_daily_mixes=1,
+        layer_weights={"same_eco": 0.0, "bridge": 0.0, "fresh": 0.0},
+    )
+    daily_zero = assemble_daily_playlists(ranked, taste, lib, cfg_zero, now_ms, random.Random(1))[0]
+    assert sum(1 for t in daily_zero.tracks if t.layer == "bridge") == 8
+    assert sum(1 for t in daily_zero.tracks if t.layer == "fresh") == 3

@@ -348,7 +348,13 @@ def _cmd_refresh(args: argparse.Namespace, data_dir: Path) -> int:
 
     if res.message.startswith("Aborted refresh:"):
         return 1
-    if args.apply_restart and not args.dry_run and not args.no_apply and not res.applied:
+    if (
+        args.apply_restart
+        and not args.dry_run
+        and not args.no_apply
+        and not res.applied
+        and not res.skipped_already_ran
+    ):
         return 1
     return 0
 

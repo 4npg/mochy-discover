@@ -605,6 +605,26 @@ def _browse_section_contents(response: dict[str, Any]) -> list[Any]:
     )
 
 
+def _has_search_container(response: dict[str, Any]) -> bool:
+    """Return True if a search response carries the expected `tabbedSearchResultsRenderer.tabs` container."""
+    return bool(
+        _list(_dict(_dict(response.get("contents")).get("tabbedSearchResultsRenderer")).get("tabs"))
+    )
+
+
+def _has_browse_section_container(response: dict[str, Any]) -> bool:
+    """Return True if a browse response carries a non-empty `sectionListRenderer` container."""
+    contents = _dict(response.get("contents"))
+    if _dict(contents.get("sectionListRenderer")):
+        return True
+    tabs = _list(_dict(contents.get("singleColumnBrowseResultsRenderer")).get("tabs"))
+    if tabs and _dict(
+        _dict(_dict(_dict(tabs[0]).get("tabRenderer")).get("content")).get("sectionListRenderer")
+    ):
+        return True
+    return False
+
+
 def _first_search_shelf_items(response: dict[str, Any]) -> list[dict[str, Any]]:
     """Navigate `tabbedSearchResultsRenderer` to the first `musicShelfRenderer` contents."""
     tabs = _list(
@@ -800,12 +820,13 @@ class InnerTubeClient:
             if parsed is not None and parsed[0] == "song":
                 songs.append(parsed[1])
 
-        self._store.set_cache(
-            cache_key,
-            [s.to_mochy_dict() for s in songs],
-            effective_ttl,
-            _now_ms(),
-        )
+        if songs or _has_search_container(resp):
+            self._store.set_cache(
+                cache_key,
+                [s.to_mochy_dict() for s in songs],
+                effective_ttl,
+                _now_ms(),
+            )
         return songs[:limit]
 
     async def search_playlists(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
@@ -832,7 +853,8 @@ class InnerTubeClient:
             if parsed is not None and parsed[0] == "playlist":
                 playlists.append(parsed[1])
 
-        self._store.set_cache(cache_key, playlists, _TTL_3D, _now_ms())
+        if playlists or _has_search_container(resp):
+            self._store.set_cache(cache_key, playlists, _TTL_3D, _now_ms())
         return playlists[:limit]
 
     async def playlist_songs(self, playlist_id: str, limit: int = 30) -> list[SongItem]:
@@ -853,20 +875,22 @@ class InnerTubeClient:
             return []
 
         contents = _dict(resp.get("contents"))
-        sec_contents = _list(
-            _dict(
-                _dict(_dict(contents.get("twoColumnBrowseResultsRenderer")).get("secondaryContents"))
-                .get("sectionListRenderer")
-            ).get("contents")
+        two_col_sec = _dict(
+            _dict(_dict(contents.get("twoColumnBrowseResultsRenderer")).get("secondaryContents"))
+            .get("sectionListRenderer")
         )
+        sec_contents = _list(two_col_sec.get("contents"))
+        has_container = bool(two_col_sec)
         if not sec_contents:
             tabs = _list(_dict(contents.get("singleColumnBrowseResultsRenderer")).get("tabs"))
             if tabs:
-                sec_contents = _list(
+                single_sec = _dict(
                     _dict(
                         _dict(_dict(tabs[0]).get("tabRenderer")).get("content")
-                    ).get("sectionListRenderer", {}).get("contents")
+                    ).get("sectionListRenderer")
                 )
+                sec_contents = _list(single_sec.get("contents"))
+                has_container = has_container or bool(single_sec)
 
         songs: list[SongItem] = []
         for entry in sec_contents:
@@ -884,12 +908,13 @@ class InnerTubeClient:
                 if parsed is not None and parsed[0] == "song":
                     songs.append(parsed[1])
 
-        self._store.set_cache(
-            cache_key,
-            [s.to_mochy_dict() for s in songs],
-            _TTL_3D,
-            _now_ms(),
-        )
+        if songs or has_container:
+            self._store.set_cache(
+                cache_key,
+                [s.to_mochy_dict() for s in songs],
+                _TTL_3D,
+                _now_ms(),
+            )
         return songs[:limit]
 
     async def watch_next(self, video_id: str) -> tuple[list[SongItem], str | None]:
@@ -941,15 +966,22 @@ class InnerTubeClient:
                 known = {s.id for s in radio_songs}
                 radio_songs.extend(s for s in mix_songs if s.id not in known)
 
-        self._store.set_cache(
-            cache_key,
-            {
-                "songs": [s.to_mochy_dict() for s in radio_songs],
-                "related_browse_id": related_browse_id,
-            },
-            _TTL_3D,
-            _now_ms(),
+        has_container = (
+            bool(tabs)
+            or bool(_dict(_dict(resp.get("continuationContents")).get("playlistPanelContinuation")))
+            or bool(radio_songs)
+            or related_browse_id is not None
         )
+        if has_container:
+            self._store.set_cache(
+                cache_key,
+                {
+                    "songs": [s.to_mochy_dict() for s in radio_songs],
+                    "related_browse_id": related_browse_id,
+                },
+                _TTL_3D,
+                _now_ms(),
+            )
         return (radio_songs, related_browse_id)
 
     def _extract_queue_panel(
@@ -1050,12 +1082,13 @@ class InnerTubeClient:
                     seen_ids.add(value.id)
                     songs.append(value)
 
-        self._store.set_cache(
-            cache_key,
-            [s.to_mochy_dict() for s in songs],
-            _TTL_3D,
-            _now_ms(),
-        )
+        if songs or _has_browse_section_container(resp):
+            self._store.set_cache(
+                cache_key,
+                [s.to_mochy_dict() for s in songs],
+                _TTL_3D,
+                _now_ms(),
+            )
         return songs
 
     async def artist_page(self, channel_id: str) -> dict[str, Any]:
