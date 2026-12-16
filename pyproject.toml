@@ -6,6 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "mochy-discover"
 version = "0.1.0"
 description = "Spotify-style local music discovery engine, CLI, and ASCII TUI for Mochy"
+license = { text = "MIT" }
+authors = [{ name = "4npg" }]
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.27",
@@ -21,6 +23,11 @@ dev = [
 
 [project.scripts]
 mochy-discover = "mochy_discover.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/4npg/mochy-discover"
+Repository = "https://github.com/4npg/mochy-discover"
+Issues = "https://github.com/4npg/mochy-discover/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
